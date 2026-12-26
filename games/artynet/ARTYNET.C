@@ -1,11 +1,16 @@
 /* ARTYNET.C - artillery over the network: a VAX terminal against an Apple II.
  *
- * ARTY (../arty) with a person in place of the CPU gunner.  The VAX runs the
- * whole game; the Apple (CP/M, ARTY.COM in the CPM repo) only draws what it is
- * told and sends back what its player types.  The two meet through cpbee's
- * talk daemon (talkd.py, TCP 518): the Apple waits as "arty", we CALL it.
+ * ARTY (../arty) with people in place of the CPU gunner.  The VAX runs the
+ * whole game; the other players (ARTY.COM on the Apple in the CPM repo,
+ * ARTY.EXE in the DOS repo) only draw what they are told and send back what is
+ * typed.  They meet through cpbee's talk daemon (talkd.py, TCP 518): each one
+ * waits under a name, and we CALL it.
  *
- *     ARTYNET [applename] [yourname]
+ *     ARTYNET [player[,player]] [yourname]
+ *
+ *     ARTYNET              you against the Apple, waiting as "arty"
+ *     ARTYNET arty,dos     three-way: the first named takes the right hand
+ *                          side, the second the middle (angles 1-179 there)
  *
  * Written for DEC C on OpenVMS VAX V7.3 with TCPware (C89); also builds with
  * gcc for testing elsewhere, and with Open Watcom for DOS in DOSBox-X (see the
@@ -66,18 +71,24 @@
 #define WIN_PAY      1000
 #define LOSE_PAY     300
 
-#define VAXP    0               /* player on the left, here        */
-#define APL     1               /* player on the right, the Apple  */
+#define NPMAX   3
+#define HOSTP   0               /* player on the left, here        */
+#define RIGHTP  1               /* the first one called            */
+#define MIDP    2               /* the second one, if any          */
 
-static const char *pname[2] = { HOSTSIDE, "Apple" };
+static int np = 2;              /* players in this game            */
+static char pname[NPMAX][16] = { HOSTSIDE, "Apple", "" };
+static const int kinds[NPMAX] = { 1, 2, 5 };    /* for colour screens */
+static const char *seat[NPMAX] = { "left", "right", "middle" };
 static const char *wname[NW] = { "Baby shell", "Big shell", "MIRV", "Dirt bomb" };
 static const int wprice[NW] = { 0, 300, 500, 150 };
 #define HALF    5               /* a tank is 2*HALF+1 columns wide */
 static const int prof[2 * HALF + 1] = { 4, 6, 6, 6, 9, 11, 9, 6, 6, 6, 4 };
 
 static int h[W];
-static int tx[2], alive[2], shield[2], cash[2], inv[2][NW], score[2];
-static int lastang[2], lastpow[2];
+static int tx[NPMAX], alive[NPMAX], shield[NPMAX], cash[NPMAX];
+static int inv[NPMAX][NW], score[NPMAX];
+static int lastang[NPMAX], lastpow[NPMAX];
 static int wind;
 static int fast;
 static int last_impact, last_off;
@@ -85,13 +96,16 @@ static int last_impact, last_off;
 #define MAXTRAIL 2000
 static int trail[MAXTRAIL][2], ntrail;
 
-static int ctl = -1, peer = -1;
+static int ctl = -1, peer[NPMAX] = { -1, -1, -1 };
 
 static void die(const char *why)
 {
+    int k;
+
     printf("\033[24;1H\n%s\n", why);
-    if (peer >= 0)
-        close(peer);
+    for (k = 1; k < NPMAX; k++)
+        if (peer[k] >= 0)
+            close(peer[k]);
     if (ctl >= 0)
         close(ctl);
     exit(EXIT_SUCCESS);
@@ -176,39 +190,58 @@ static int net_open(const char *host)
     return s;
 }
 
-/* register with talkd, call the Apple and open the data connection */
-static void net_call(const char *host, const char *them, const char *me)
+/* register with talkd, call each player and open their data connections */
+static void net_call(const char *host, char them[NPMAX][48], const char *me)
 {
     char line[200], token[80];
+    int k, waiting;
 
     ctl = net_open(host);
     sprintf(line, "HELLO %.12s", me);
     net_line(ctl, line);
     if (!net_read(ctl, line, sizeof line) || strncmp(line, "OK ", 3) != 0)
         die("talkd would not take our name.");
-    sprintf(line, "CALL c1 %.40s", them);
-    net_line(ctl, line);
-    printf("Challenging %s.  Answer Y on the Apple...\n", them);
-    for (;;) {
+    for (k = 1; k < np; k++) {
+        sprintf(line, "CALL c%d %.40s", k, them[k]);
+        net_line(ctl, line);
+        printf("Challenging %s.  Answer Y there...\n", them[k]);
+    }
+    for (waiting = np - 1; waiting > 0;) {
         fflush(stdout);
         if (!net_read(ctl, line, sizeof line))
             die("talkd hung up.");
-        if (strncmp(line, "CONNECT c1 ", 11) == 0)
-            break;
         if (strncmp(line, "GONE ", 5) == 0 || strncmp(line, "ERR ", 4) == 0) {
             printf("%s\n", line);
-            die("No game.  Is ARTY waiting on the Apple?");
+            die("No game.  Is ARTY waiting at the other end?");
         }
+        if (strncmp(line, "CONNECT c", 9) != 0)
+            continue;
+        k = atoi(line + 9);
+        if (k < 1 || k >= np || peer[k] >= 0 || strlen(line) < 12)
+            continue;
+        sprintf(token, "%.70s", line + 11);
+        peer[k] = net_open(host);
+        sprintf(line, "ATTACH %s", token);
+        net_line(peer[k], line);
+        net_line(peer[k], "Z");
+        sprintf(line, "M 20 You are in, %.12s.", pname[k]);
+        net_line(peer[k], line);
+        waiting--;
     }
-    sprintf(token, "%.70s", line + 11);
-    peer = net_open(host);
-    sprintf(line, "ATTACH %s", token);
-    net_line(peer, line);
 }
 
-/* ------------------------------------------------- the Apple's screen */
+/* ------------------------------------------- the other players' screens */
 
-/* kind is only for colour: 1 and 2 the tanks, 3 the trail, 4 a blast.  The
+/* the same line to all of them */
+static void a_all(const char *line)
+{
+    int k;
+
+    for (k = 1; k < np; k++)
+        net_line(peer[k], line);
+}
+
+/* kind is only for colour: 1, 2 and 5 the tanks, 3 the trail, 4 a blast.  The
  * Apple ignores it. */
 static void a_span(int col, int y0, int y1, int set, int kind)
 {
@@ -221,7 +254,7 @@ static void a_span(int col, int y0, int y1, int set, int kind)
     if (y1 > HMAX)
         y1 = HMAX;
     sprintf(line, "S %d %d %d %d %d", col, y0, y1, set, kind);
-    net_line(peer, line);
+    a_all(line);
 }
 
 static void a_ground(int from, int to)
@@ -237,31 +270,54 @@ static void a_ground(int from, int to)
         n = sprintf(line, "G %d", from);
         for (c = 0; c < 16 && from <= to; c++, from++)
             n += sprintf(line + n, " %d", h[from]);
-        net_line(peer, line);
+        a_all(line);
     }
 }
 
 static void a_tank(int k)
 {
-    int dx, face = k == VAXP ? 1 : -1;
+    int dx, face = k == HOSTP ? 1 : -1;
 
     if (!alive[k])
         return;
     for (dx = -HALF; dx <= HALF; dx++) {
-        a_span(tx[k] + dx, h[tx[k]], h[tx[k]] + prof[dx + HALF] - 1, 1, k + 1);
+        a_span(tx[k] + dx, h[tx[k]], h[tx[k]] + prof[dx + HALF] - 1, 1, kinds[k]);
         if (shield[k])
-            a_span(tx[k] + dx, h[tx[k]] + 17, h[tx[k]] + 18, 1, k + 1);
+            a_span(tx[k] + dx, h[tx[k]] + 17, h[tx[k]] + 18, 1, kinds[k]);
     }
-    for (dx = 1; dx <= 5; dx++)         /* the barrel */
-        a_span(tx[k] + face * dx, h[tx[k]] + 8 + dx, h[tx[k]] + 9 + dx, 1, k + 1);
+    if (k == MIDP)                      /* fires both ways: barrel up */
+        a_span(tx[k], h[tx[k]] + 11, h[tx[k]] + 15, 1, kinds[k]);
+    else
+        for (dx = 1; dx <= 5; dx++)     /* the barrel */
+            a_span(tx[k] + face * dx, h[tx[k]] + 8 + dx, h[tx[k]] + 9 + dx, 1,
+                   kinds[k]);
 }
 
-static void a_msg(int row, const char *text)
+static void a_tanks(void)
+{
+    int k;
+
+    for (k = 0; k < np; k++)
+        a_tank(k);
+}
+
+/* a message on one player's screen */
+static void a_msg_to(int k, int row, const char *text)
 {
     char line[120];
 
     sprintf(line, "M %d %.79s", row, text);
-    net_line(peer, line);
+    net_line(peer[k], line);
+}
+
+/* ... or on all of them but `but` (0: on all) */
+static void a_msg_but(int but, int row, const char *text)
+{
+    int k;
+
+    for (k = 1; k < np; k++)
+        if (k != but)
+            a_msg_to(k, row, text);
 }
 
 /* --------------------------------------------------- the VT100 screen */
@@ -279,28 +335,49 @@ static void v_goto(int r, int c)
 
 static char cell(int r, int x)
 {
-    int k, base;
+    int k, base, at;
 
     if (h[x * 2] > r * VSTEP + 3)
         return '#';
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < np; k++) {
         base = h[tx[k]] / VSTEP;
-        if (alive[k] && r == base && abs(x - tx[k] / 2) <= 1)
-            return (shield[k] ? "[V][A]" : "(V)(A)")[k * 3 + x - tx[k] / 2 + 1];
+        at = x - tx[k] / 2;
+        if (alive[k] && r == base && abs(at) <= 1) {
+            if (at == 0)
+                return (char) toupper((unsigned char) pname[k][0]);
+            return shield[k] ? (at < 0 ? '[' : ']') : (at < 0 ? '(' : ')');
+        }
     }
     return ' ';
 }
 
+/* "VAX 1   Apple 0   DOS 0" */
+static void scores(char *out)
+{
+    int k, n = 0;
+
+    for (k = 0; k < np; k++)
+        n += sprintf(out + n, "%s%s %d", k ? "   " : "", pname[k], score[k]);
+}
+
+static void wind_arrows(char *out)
+{
+    int n = abs(wind);
+
+    memset(out, wind < 0 ? '<' : '>', n);
+    out[n] = '\0';
+}
+
 static void render(void)
 {
-    char arrows[12];
-    int r, x, n = abs(wind);
+    char arrows[12], sc[80];
+    int r, x;
 
-    memset(arrows, wind < 0 ? '<' : '>', n);
-    arrows[n] = '\0';
+    wind_arrows(arrows);
+    scores(sc);
     printf("\033[H");
-    printf("ARTYNET      " HOSTSIDE " %d   Apple %d   (first to %d)    Wind %-9s %+d\033[K\n",
-           score[VAXP], score[APL], WINS, arrows, wind);
+    printf("ARTYNET  %s   (first to %d)   Wind %-9s %+d\033[K\n",
+           sc, WINS, arrows, wind);
     for (r = VROWS - 1; r >= 0; r--) {
         for (x = 0; x < VCOLS; x++)
             putchar(cell(r, x));
@@ -309,35 +386,34 @@ static void render(void)
     fflush(stdout);
 }
 
-/* a message both players see; n is 0 or 1 */
+/* a message all players see; n is 0 or 1 */
 static void both(int n, const char *text)
 {
     v_line(21 + n, text);
-    a_msg(20 + n, text);
+    a_msg_but(0, 20 + n, text);
 }
 
-/* the score and wind on both screens */
+/* the score and wind on every screen */
 static void show_status(void)
 {
-    char status[100];
-    int n = abs(wind);
-    char arrows[12];
+    char status[160], arrows[12], sc[80];
+    int k;
 
     printf("\033[2J");
     render();
-    memset(arrows, wind < 0 ? '<' : '>', n);
-    arrows[n] = '\0';
-    sprintf(status, HOSTSIDE " %d   Apple %d (you, on the right)   Wind %-9s %+d",
-            score[VAXP], score[APL], arrows, wind);
-    a_msg(23, status);
+    wind_arrows(arrows);
+    scores(sc);
+    for (k = 1; k < np; k++) {
+        sprintf(status, "%s  (you: %s)  Wind %-9s %+d", sc, seat[k], arrows, wind);
+        a_msg_to(k, 23, status);
+    }
 }
 
-/* draw everything on both screens */
+/* draw everything on every screen */
 static void redraw(void)
 {
     a_ground(0, W - 1);
-    a_tank(VAXP);
-    a_tank(APL);
+    a_tanks();
     show_status();
 }
 
@@ -346,26 +422,30 @@ static void redraw(void)
 /* 0 with *out set, or ends the game if the player types Q or leaves */
 static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
 {
-    char q[120], buf[80], cmd[128];
+    char q[120], buf[80], cmd[128], text[80];
     int v;
 
     for (;;) {
         sprintf(q, "%s (%d-%d) [%d]: ", prompt, lo, hi, def);
-        if (k == VAXP) {
+        if (k == HOSTP) {
             v_line(23, q);
             if (!fgets(buf, sizeof buf, stdin))
                 buf[0] = 'q';
         } else {
-            v_line(23, "Waiting for the Apple...");
+            sprintf(text, "Waiting for %s...", pname[k]);
+            v_line(23, text);
             sprintf(cmd, "Q %.110s", q);
-            net_line(peer, cmd);
-            if (!net_read(peer, buf, sizeof buf))
-                die("The Apple hung up.");
+            net_line(peer[k], cmd);
+            if (!net_read(peer[k], buf, sizeof buf)) {
+                sprintf(text, "%s hung up.", pname[k]);
+                die(text);
+            }
         }
         if (toupper((unsigned char) buf[0]) == 'Q') {
-            a_msg(20, k == APL ? "You gave up." : "The " HOSTSIDE " gave up.");
-            net_line(peer, "X");
-            die(k == APL ? "The Apple gave up." : "Bye.");
+            sprintf(text, "%s gave up.", pname[k]);
+            a_msg_but(0, 20, text);
+            a_all("X");
+            die(k == HOSTP ? "Bye." : text);
         }
         if (buf[0] == '\n' || buf[0] == '\0') {
             *out = def;
@@ -381,8 +461,10 @@ static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
 
 static void shop(int k)
 {
-    char l1[100], l2[100];
+    char l1[100], l2[100], wait[60];
     int c;
+
+    sprintf(wait, "%s is shopping...", pname[k]);
 
     for (;;) {
         sprintf(l1, "SHOP  $%d   1) Big $%d (%d)  2) MIRV $%d (%d)",
@@ -391,16 +473,16 @@ static void shop(int k)
         sprintf(l2, "3) Dirt $%d (%d)  4) Shield $%d (%s)   0) Fight",
                 wprice[W_DIRT], inv[k][W_DIRT], SHIELD_PRICE,
                 shield[k] ? "have one" : "none");
-        if (k == VAXP) {
-            a_msg(20, "The " HOSTSIDE " is shopping...");
-            a_msg(21, "");
+        a_msg_but(k, 20, wait);
+        a_msg_but(k, 21, "");
+        if (k == HOSTP) {
             v_line(21, l1);
             v_line(22, l2);
         } else {
-            v_line(21, "The Apple is shopping...");
+            v_line(21, wait);
             v_line(22, "");
-            a_msg(20, l1);
-            a_msg(21, l2);
+            a_msg_to(k, 20, l1);
+            a_msg_to(k, 21, l2);
         }
         ask(k, "Buy which", 0, 0, 4, &c);
         if (c == 0)
@@ -432,9 +514,11 @@ static void new_round(void)
             v = 90;
         h[x] = v;
     }
-    tx[VAXP] = 11 + rnd(18);
-    tx[APL] = W - 12 - rnd(18);
-    for (k = 0; k < 2; k++) {
+    tx[HOSTP] = 11 + rnd(18);
+    tx[RIGHTP] = W - 12 - rnd(18);
+    if (np > MIDP)
+        tx[MIDP] = 62 + rnd(17);
+    for (k = 0; k < np; k++) {
         for (x = tx[k] - HALF - 1; x <= tx[k] + HALF + 1; x++)
             h[x] = h[tx[k]];
         alive[k] = 1;
@@ -476,7 +560,7 @@ static int fly(double x0, double y0, double vx, double vy, int mirv,
         }
         if (y < 0.0 || y < h[col])
             break;
-        for (k = 0; k < 2; k++)
+        for (k = 0; k < np; k++)
             if (alive[k] && abs(col - tx[k]) <= HALF && y < h[tx[k]] + 11.0)
                 res = -1;
         if (res)
@@ -557,7 +641,7 @@ static int boom(double ex, double ey, double radius, double killr, int dirt)
     disc(ex, ey, radius, 0);
 
     if (!dirt)
-        for (k = 0; k < 2; k++) {
+        for (k = 0; k < np; k++) {
             dx = tx[k] * 2.0 + 1.0 - ex;
             dy = h[tx[k]] + 4.0 - ey;
             if (alive[k] && dx * dx + dy * dy <= killr * killr) {
@@ -589,8 +673,12 @@ static int boom(double ex, double ey, double radius, double killr, int dirt)
         }
     }
     a_ground(lo, hi);
-    a_tank(VAXP);
-    a_tank(APL);
+    for (k = 0; k < np; k++)        /* clear away what is left of the dead */
+        if (dead & (1 << k)) {
+            alive[k] = 0;
+            a_ground(tx[k] - HALF - 1, tx[k] + HALF + 1);
+        }
+    a_tanks();
     render();
     return dead;
 }
@@ -604,10 +692,9 @@ static int shoot(int who, int ang, int pw, int wp)
     int res, r2, k, dead = 0;
 
     erase_trail();
-    a_tank(VAXP);
-    a_tank(APL);
-    res = fly(tx[who] * 2.0 + 1.0, h[tx[who]] + 13.0,
-              (who == APL ? -1.0 : 1.0) * v * cos(a), v * sin(a),
+    a_tanks();
+    res = fly(tx[who] * 2.0 + 1.0, h[tx[who]] + (who == MIDP ? 17.0 : 13.0),
+              (who == RIGHTP ? -1.0 : 1.0) * v * cos(a), v * sin(a),
               wp == W_MIRV, &ex, &ey, &evx);
     if (res == 2) {
         for (k = 0; k < 3; k++) {
@@ -634,17 +721,17 @@ static int shoot(int who, int ang, int pw, int wp)
 static void turn(int who)
 {
     char text[100];
-    int wp = 1, d, dead;
+    int wp = 1, d, dead, dir, k, t = -1;
 
     sprintf(text, "%s to fire.", pname[who]);
     both(0, text);
     sprintf(text, "$%d  Shield:%s  Weapons: 1 Baby  2 Big(%d)  3 MIRV(%d)  4 Dirt(%d)",
             cash[who], shield[who] ? "yes" : "no", inv[who][W_BIG],
             inv[who][W_MIRV], inv[who][W_DIRT]);
-    if (who == VAXP)
+    if (who == HOSTP)
         v_line(22, text);
     else
-        a_msg(21, text);
+        a_msg_to(who, 21, text);
     for (;;) {
         ask(who, "Weapon", 1, 1, NW, &wp);
         if (wp == 1 || inv[who][wp - 1] > 0)
@@ -653,48 +740,98 @@ static void turn(int who)
     wp--;
     if (wp != W_BABY)
         inv[who][wp]--;
-    ask(who, "Angle", lastang[who], 1, 89, &lastang[who]);
+    if (who == MIDP)
+        ask(who, "Angle, over 90 = left", lastang[who], 1, 179, &lastang[who]);
+    else
+        ask(who, "Angle", lastang[who], 1, 89, &lastang[who]);
     ask(who, "Power", lastpow[who], 1, 100, &lastpow[who]);
     sprintf(text, "%s fires a %s: angle %d, power %d", pname[who], wname[wp],
             lastang[who], lastpow[who]);
     both(0, text);
     both(1, "");
     v_line(23, "");
+    dir = (who == RIGHTP) != (lastang[who] > 90) ? -1 : 1;
     dead = shoot(who, lastang[who], lastpow[who], wp);
-    if (dead & 1)
-        alive[VAXP] = 0;
-    if (dead & 2)
-        alive[APL] = 0;
     if (!dead) {
-        /* columns past the target, seen from the gunner */
-        d = (last_impact - tx[1 - who]) * (who == VAXP ? 1 : -1);
+        /* the living enemy nearest to where it came down */
+        for (k = 0; k < np; k++)
+            if (k != who && alive[k]
+                && (t < 0 || abs(last_impact - tx[k]) < abs(last_impact - tx[t])))
+                t = k;
+        d = (last_impact - tx[t]) * dir;    /* past it, seen from the gunner */
         if (last_off)
             strcpy(text, "The shell sails off the map.");
-        else if (d < 0)
-            sprintf(text, "%s's shell landed %d columns short.", pname[who], -d);
         else
-            sprintf(text, "%s's shell landed %d columns long.", pname[who], d);
+            sprintf(text, "%s's shell landed %d columns %s%s%s.", pname[who],
+                    abs(d), d < 0 ? "short" : "long", np > 2 ? " of " : "",
+                    np > 2 ? pname[t] : "");
         both(1, text);
         pause_s(2.0);
     }
 }
 
+static int living(void)
+{
+    int k, n = 0;
+
+    for (k = 0; k < np; k++)
+        n += alive[k];
+    return n;
+}
+
+/* what to call a player: by the name they wait under */
+static void nickname(const char *them, char *out)
+{
+    char who[16];
+    int i;
+
+    for (i = 0; i < 12 && them[i] && them[i] != '@'; i++)
+        who[i] = them[i];
+    who[i] = '\0';
+    if (strcmp(who, "arty") == 0)
+        strcpy(out, "Apple");
+    else if (strcmp(who, "dos") == 0)
+        strcpy(out, "DOS");
+    else
+        strcpy(out, who);
+}
+
 int main(int argc, char **argv)
 {
-    const char *them = argc > 1 ? argv[1] : "arty";
+    const char *list = argc > 1 ? argv[1] : "arty";
     const char *me = argc > 2 ? argv[2] : HOSTNICK;
     const char *host = getenv("TALKD_HOST");
-    char text[100];
-    int who, k, i, again, round = 0;
+    char them[NPMAX][48], text[120], *comma;
+    int who, k, i, again, best, round = 0;
 
     fast = getenv("ARTY_FAST") != NULL;
     srand(getenv("ARTY_SEED") ? (unsigned) atoi(getenv("ARTY_SEED"))
                               : (unsigned) time(NULL));
+    sprintf(them[RIGHTP], "%.47s", list);
+    them[MIDP][0] = '\0';
+    comma = strchr(them[RIGHTP], ',');
+    if (comma != NULL) {
+        *comma = '\0';
+        sprintf(them[MIDP], "%.47s", comma + 1);
+        np = 3;
+    }
+#ifdef __DOS__
+    if (np > 2)
+        die("DOS has only two connections: host three-way games on the VAX.");
+#endif
+    for (k = 1; k < np; k++) {
+        if (!them[k][0])
+            die("Usage: ARTYNET [player[,player]] [yourname]");
+        nickname(them[k], pname[k]);
+    }
+    for (k = 1; k < np; k++)        /* tell alike names apart */
+        for (i = 0; i < k; i++)
+            if (strcmp(pname[k], pname[i]) == 0)
+                sprintf(pname[k] + strlen(pname[k]), "%d", k + 1);
     net_call(host ? host : "cpbee", them, me);
-    net_line(peer, "Z");
 
     do {
-        for (k = 0; k < 2; k++) {
+        for (k = 0; k < np; k++) {
             score[k] = 0;
             cash[k] = START_CASH;
             shield[k] = 0;
@@ -703,50 +840,53 @@ int main(int argc, char **argv)
             for (i = 0; i < NW; i++)
                 inv[k][i] = 0;
         }
-        while (score[VAXP] < WINS && score[APL] < WINS) {
+        for (best = 0; score[best] < WINS;) {
             printf("\033[2J");
-            net_line(peer, "Z");
-            shop(VAXP);
-            shop(APL);
+            a_all("Z");
+            for (k = 0; k < np; k++)
+                shop(k);
             new_round();
-            net_line(peer, "Z");
+            a_all("Z");
             redraw();
-            who = round++ % 2;
-            while (alive[VAXP] && alive[APL]) {
-                turn(who);
-                who = 1 - who;
-                wind += rnd(3) - 1;
-                if (wind > 9)
-                    wind = 9;
-                if (wind < -9)
-                    wind = -9;
-                if (alive[VAXP] && alive[APL])
-                    show_status();
+            who = round++ % np;
+            while (living() > 1) {
+                if (alive[who]) {
+                    turn(who);
+                    wind += rnd(3) - 1;
+                    if (wind > 9)
+                        wind = 9;
+                    if (wind < -9)
+                        wind = -9;
+                    if (living() > 1)
+                        show_status();
+                }
+                who = (who + 1) % np;
             }
-            if (!alive[VAXP] && !alive[APL]) {
+            if (living() == 0) {
                 strcpy(text, "Mutual destruction - round drawn.");
-                cash[VAXP] += LOSE_PAY;
-                cash[APL] += LOSE_PAY;
+                for (k = 0; k < np; k++)
+                    cash[k] += LOSE_PAY;
             } else {
-                k = alive[VAXP] ? VAXP : APL;
-                sprintf(text, "*** %s is destroyed!  %s wins the round. ***",
-                        pname[1 - k], pname[k]);
-                score[k]++;
-                cash[k] += WIN_PAY;
-                cash[1 - k] += LOSE_PAY;
+                for (i = 0; !alive[i]; i++)
+                    ;
+                sprintf(text, "*** %s wins the round. ***", pname[i]);
+                score[i]++;
+                for (k = 0; k < np; k++)
+                    cash[k] += k == i ? WIN_PAY : LOSE_PAY;
+                if (score[i] > score[best])
+                    best = i;
             }
             both(0, text);
             both(1, "");
             pause_s(3.0);
         }
-        sprintf(text, "%s WINS THE MATCH!  " HOSTSIDE " %d, Apple %d.",
-                score[VAXP] > score[APL] ? HOSTSIDE : "APPLE",
-                score[VAXP], score[APL]);
+        sprintf(text, "%s WINS THE MATCH!  ", pname[best]);
+        scores(text + strlen(text));
         both(0, text);
-        ask(VAXP, "Play again? 1 = yes", 0, 0, 1, &again);
+        ask(HOSTP, "Play again? 1 = yes", 0, 0, 1, &again);
     } while (again);
 
-    net_line(peer, "X");
+    a_all("X");
     die("Good game.");
     return 0;
 }

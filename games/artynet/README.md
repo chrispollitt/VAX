@@ -1,7 +1,8 @@
 # ARTYNET
 
-[ARTY](../arty) with a person in place of the CPU: you on a VAX VT100 against
-someone on an Apple II with hi-res graphics.  First to 3 rounds.
+[ARTY](../arty) with people in place of the CPU: you on a VAX VT100 against
+an Apple II with hi-res graphics, a DOS machine in VGA, or both at once.  First
+to 3 round wins.
 
 This program runs the whole game.  The Apple side is `ARTY.COM` in the CPM
 repo, which only draws and asks; the line protocol is described at the top of
@@ -10,9 +11,15 @@ the VAX zone's firewall must accept.
 
     $ @BUILD_ARTYNET
     $ ARTYNET              ! challenges the Apple waiting as "arty"
-    $ ARTYNET bob          ! ... as "bob"
+    $ ARTYNET bob          ! ... or whoever waits as "bob"
+    $ ARTYNET arty,dos     ! three-way: Apple on the right, DOS in the middle
 
-On the Apple, first type `B:ARTY`, then press `Y` when it asks.
+On the Apple, first type `B:ARTY`; on DOS (the DOS repo), `ARTY`.  Each presses
+`Y` when rung.
+
+In a three-way game the last tank standing wins the round.  The middle gunner
+fires either way: angles under 90 go right, over 90 go left.  A game hosted
+from DOS is limited to two players.
 
 Elsewhere it builds with `gcc ARTYNET.C -lm`; `TALKD_HOST` names the talk
 daemon's host.
