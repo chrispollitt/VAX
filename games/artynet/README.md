@@ -10,9 +10,9 @@ its `arty/ARTY.ASM`.  The two meet through cpbee's `talkd.py` on TCP 518, which
 the VAX zone's firewall must accept.
 
     $ @BUILD_ARTYNET
-    $ ARTYNET              ! challenges the Apple waiting as "arty"
+    $ ARTYNET              ! challenges the Apple waiting as "cpm"
     $ ARTYNET bob          ! ... or whoever waits as "bob"
-    $ ARTYNET arty,dos     ! three-way: Apple on the right, DOS in the middle
+    $ ARTYNET cpm,dos      ! three-way: Apple on the right, DOS in the middle
 
 On the Apple, first type `B:ARTY`; on DOS (the DOS repo), `ARTY`.  Each presses
 `Y` when rung.

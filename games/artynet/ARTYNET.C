@@ -8,8 +8,8 @@
  *
  *     ARTYNET [player[,player]] [yourname]
  *
- *     ARTYNET              you against the Apple, waiting as "arty"
- *     ARTYNET arty,dos     three-way: the first named takes the right hand
+ *     ARTYNET              you against the Apple, waiting as "cpm"
+ *     ARTYNET cpm,dos      three-way: the first named takes the right hand
  *                          side, the second the middle (angles 1-179 there)
  *
  * Written for DEC C on OpenVMS VAX V7.3 with TCPware (C89); also builds with
@@ -77,7 +77,7 @@
 #define MIDP    2               /* the second one, if any          */
 
 static int np = 2;              /* players in this game            */
-static char pname[NPMAX][16] = { HOSTSIDE, "Apple", "" };
+static char pname[NPMAX][16] = { HOSTSIDE, "CPM", "" };
 static const int kinds[NPMAX] = { 1, 2, 5 };    /* for colour screens */
 static const char *seat[NPMAX] = { "left", "right", "middle" };
 static const char *wname[NW] = { "Baby shell", "Big shell", "MIRV", "Dirt bomb" };
@@ -788,8 +788,8 @@ static void nickname(const char *them, char *out)
     for (i = 0; i < 12 && them[i] && them[i] != '@'; i++)
         who[i] = them[i];
     who[i] = '\0';
-    if (strcmp(who, "arty") == 0)
-        strcpy(out, "Apple");
+    if (strcmp(who, "cpm") == 0)
+        strcpy(out, "CPM");
     else if (strcmp(who, "dos") == 0)
         strcpy(out, "DOS");
     else
@@ -798,7 +798,7 @@ static void nickname(const char *them, char *out)
 
 int main(int argc, char **argv)
 {
-    const char *list = argc > 1 ? argv[1] : "arty";
+    const char *list = argc > 1 ? argv[1] : "cpm";
     const char *me = argc > 2 ? argv[2] : HOSTNICK;
     const char *host = getenv("TALKD_HOST");
     char them[NPMAX][48], text[120], *comma;
