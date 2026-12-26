@@ -9,6 +9,9 @@
 # The terminal is writable, so keep it on one interface, "lo" by default, behind an authenticating proxy
 # (POSIX/web-ttyd).  For no browser chrome at all, use F11, or the browser's "install as app".
 #
+# Sixel pictures are on, and the page tells a program that asks how big its character cells are
+# (games/artynet draws its colour field that way).
+#
 # SCROLLBACK=0 gives a real VT100's behaviour (nothing scrolls back) and removes the scrollbar.
 #
 #   ./ttyd/run-ttyd.sh                      # login    http://127.0.0.1:7683/
@@ -33,6 +36,7 @@ export VAX_HOST VAX_PORT VAX_NAME VAX_BOOT_WAIT VAX_HINT VAX_ATTACH_DELAY VAX_PR
 exec "${TTYD:-ttyd}" -W -i "${IFACE:-lo}" -p "${PORT:-$port}" -m "${MAX_CLIENTS:-$max}" \
   -T vt100 ${BASE:+-b "$BASE"} \
   -t titleFixed="$title" -t disableLeaveAlert=true -t disableResizeOverlay=true \
+  -t enableSixel=true -t 'windowOptions={"getCellSizePixels":true,"getWinSizePixels":true}' \
   -t macOptionIsMeta=true -t cursorBlink=true -t scrollback="${SCROLLBACK:-2000}" -t fontSize=16 \
   -t 'fontFamily=Cascadia Mono, Consolas, DejaVu Sans Mono, Menlo, monospace' \
   -t 'theme={"background":"#000000","foreground":"#d8d8d8"}' \

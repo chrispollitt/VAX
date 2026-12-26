@@ -21,5 +21,12 @@ In a three-way game the last tank standing wins the round.  The middle gunner
 fires either way: angles under 90 go right, over 90 go left.  A game hosted
 from DOS is limited to two players.
 
-Elsewhere it builds with `gcc ARTYNET.C -lm`; `TALKD_HOST` names the talk
+## The picture
+
+On a terminal that can draw Sixel, `ARTYNET` shows the field in colour; it asks
+the terminal, so there is nothing to set.  The cpvax web pages (`simh/ttyd`)
+do.  Anything else gets a character view.  `$ DEFINE ARTY_TEXT 1` forces
+characters.
+
+Elsewhere it builds with `gcc -x c ARTYNET.C -lm`; `TALKD_HOST` names the talk
 daemon's host.

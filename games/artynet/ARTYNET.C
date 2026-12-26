@@ -18,7 +18,9 @@
  * daemon's host.
  *
  * The world is 280 by 160 Apple pixels: 140 ground columns 2 pixels wide,
- * y up from the bottom.  The VT100 shows it as 70 by 18.
+ * y up from the bottom.  A terminal that answers that it can draw Sixel (and
+ * says how big its character cells are) shows it in colour; any other shows
+ * it as 70 by 18 characters.  Define ARTY_TEXT to force the characters.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,7 +40,11 @@
 #include <inet.h>
 #include <netdb.h>
 #include <lib$routines.h>
+#include <descrip.h>
+#include <starlet.h>
+#include <iodef.h>
 #else
+#include <termios.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -97,6 +103,257 @@ static int last_impact, last_off;
 static int trail[MAXTRAIL][2], ntrail;
 
 static int ctl = -1, peer[NPMAX] = { -1, -1, -1 };
+
+/* ---------------------------------------------------------- the picture */
+
+/* Our own copy of what the other screens show, one byte for each world column
+ * and height (top row first), drawn here with Sixel. */
+#define G_SKY    1
+#define G_GROUND 2
+#define G_GRASS  3
+#define NCOL     9
+#define PICROW   2              /* screen line where the picture starts   */
+#define PICROWS  19             /* ... and how many lines it may use      */
+
+static const char *gpal[NCOL] = {       /* red;green;blue, percent */
+    "0;0;0", "0;0;67", "67;33;0", "33;100;33", "100;33;33", "33;100;100",
+    "100;100;33", "100;33;100", "100;100;100" };
+static const unsigned char kindcol[6] = { 8, 4, 5, 6, 6, 7 };
+
+static int gfx;                         /* drawing with Sixel?             */
+static int cw, ch, sx, sy;              /* cell size; pixels per unit      */
+static unsigned char canvas[HMAX + 1][W];
+static int dc0 = W, dc1 = -1, dr0 = HMAX + 1, dr1 = -1;    /* to redraw */
+static int linelen;
+
+static void cv_span(int col, int y0, int y1, int colour)
+{
+    int y;
+
+    if (col < 0 || col >= W)
+        return;
+    if (y0 < 0)
+        y0 = 0;
+    if (y1 > HMAX)
+        y1 = HMAX;
+    for (y = y0; y <= y1; y++) {
+        int r = HMAX - y;
+
+        if (canvas[r][col] == colour)
+            continue;
+        canvas[r][col] = (unsigned char) colour;
+        if (col < dc0) dc0 = col;
+        if (col > dc1) dc1 = col;
+        if (r < dr0) dr0 = r;
+        if (r > dr1) dr1 = r;
+    }
+}
+
+static void cv_column(int col, int high)
+{
+    cv_span(col, high, HMAX, G_SKY);
+    cv_span(col, 0, high - 4, G_GROUND);
+    cv_span(col, high > 3 ? high - 3 : 0, high - 1, G_GRASS);
+}
+
+static void gfx_dirty(void)
+{
+    dc0 = 0;
+    dc1 = W - 1;
+    dr0 = 0;
+    dr1 = HMAX;
+}
+
+static void cv_clear(void)
+{
+    int c;
+
+    for (c = 0; c < W; c++)
+        cv_column(c, 0);
+    gfx_dirty();
+}
+
+/* Sixel data may be broken between items, and must be: a terminal line is
+ * only so long */
+static void item(const char *text)
+{
+    linelen += (int) strlen(text);
+    if (linelen > 72) {
+        putchar('\n');
+        linelen = (int) strlen(text);
+    }
+    fputs(text, stdout);
+}
+
+static void run_of(int bits, int n)
+{
+    char t[24];
+    int i;
+
+    if (n <= 0)
+        return;
+    if (n > 3)
+        sprintf(t, "!%d%c", n, 63 + bits);
+    else {
+        for (i = 0; i < n; i++)
+            t[i] = (char) (63 + bits);
+        t[n] = '\0';
+    }
+    item(t);
+}
+
+/* redraw the character cells that cover whatever has changed */
+static void gfx_flush(void)
+{
+    int pw, ph, x0, x1, y0, y1, band, colour, used, i, c, x, to, bits;
+    int last, n;
+    char t[40];
+
+    if (!gfx || dc1 < 0)
+        return;
+    pw = W * sx;
+    ph = (HMAX + 1) * sy;
+    x0 = dc0 * sx / cw * cw;
+    x1 = ((dc1 + 1) * sx + cw - 1) / cw * cw;
+    y0 = dr0 * sy / ch * ch;
+    y1 = ((dr1 + 1) * sy + ch - 1) / ch * ch;
+    if (x1 > pw)
+        x1 = pw;
+    if (y1 > ph)
+        y1 = ph;
+
+    printf("\033[%d;%dH\033P0;1;0q", PICROW + y0 / ch, 1 + x0 / cw);
+    linelen = 20;
+    sprintf(t, "\"1;1;%d;%d", x1 - x0, y1 - y0);
+    item(t);
+    for (i = 1; i < NCOL; i++) {
+        sprintf(t, "#%d;2;%s", i, gpal[i]);
+        item(t);
+    }
+    for (band = y0; band < y1; band += 6) {
+        used = 0;                       /* which colours are in this band */
+        for (i = 0; i < 6 && band + i < y1; i++)
+            for (c = x0 / sx; c <= (x1 - 1) / sx; c++)
+                used |= 1 << canvas[(band + i) / sy][c];
+        for (colour = 1; colour < NCOL; colour++) {
+            if (!(used & (1 << colour)))
+                continue;
+            sprintf(t, "#%d", colour);
+            item(t);
+            last = 0;
+            n = 0;
+            for (x = x0; x < x1; x = to) {
+                c = x / sx;
+                to = (c + 1) * sx;
+                if (to > x1)
+                    to = x1;
+                bits = 0;
+                for (i = 0; i < 6 && band + i < y1; i++)
+                    if (canvas[(band + i) / sy][c] == colour)
+                        bits |= 1 << i;
+                if (bits != last) {
+                    run_of(last, n);
+                    last = bits;
+                    n = 0;
+                }
+                n += to - x;
+            }
+            run_of(last, n);
+            item("$");
+        }
+        item("-");
+    }
+    fputs("\033\\", stdout);
+    fflush(stdout);
+    dc0 = W;
+    dr0 = HMAX + 1;
+    dc1 = dr1 = -1;
+}
+
+#ifndef __DOS__
+/* ask the terminal what it is and how big its cells are; reply is read
+ * until the second answer's final 't' or a pause */
+static void ask_terminal(char *reply, int max)
+{
+    int n = 0;
+    char c;
+
+#ifdef __VMS
+    $DESCRIPTOR(dev, "SYS$COMMAND");
+    unsigned short chan, iosb[4];
+
+    if (!(sys$assign(&dev, &chan, 0, 0) & 1))
+        return;
+    printf("\033[c\033[16t");
+    fflush(stdout);
+    while (n < max - 1) {
+        if (!(sys$qiow(0, chan, IO$_TTYREADALL | IO$M_NOECHO | IO$M_TIMED,
+                       iosb, 0, 0, &c, 1, 3, 0, 0, 0) & 1) || !(iosb[0] & 1))
+            break;
+        reply[n++] = c;
+        if (c == 't')
+            break;
+    }
+    sys$dassgn(chan);
+#else
+    struct termios old, raw;
+
+    if (!isatty(0) || !isatty(1) || tcgetattr(0, &old) != 0)
+        return;
+    raw = old;
+    raw.c_lflag &= ~(ICANON | ECHO);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 30;
+    tcsetattr(0, TCSANOW, &raw);
+    printf("\033[c\033[16t");
+    fflush(stdout);
+    while (n < max - 1 && read(0, &c, 1) == 1) {
+        reply[n++] = c;
+        if (c == 't')
+            break;
+    }
+    tcsetattr(0, TCSANOW, &old);
+#endif
+    reply[n] = '\0';
+}
+#endif
+
+static void gfx_probe(void)
+{
+#ifndef __DOS__
+    char reply[120], *p;
+    int sixel = 0, high = 0, wide = 0;
+
+    if (getenv("ARTY_TEXT") != NULL)
+        return;
+    reply[0] = '\0';
+    ask_terminal(reply, (int) sizeof reply);
+    p = strstr(reply, "\033[?");         /* 4 among these means Sixel */
+    if (p != NULL)
+        for (p += 3; *p >= '0' && *p <= '9'; p++) {
+            if (atoi(p) == 4)
+                sixel = 1;
+            while (*p >= '0' && *p <= '9')
+                p++;
+            if (*p != ';')
+                break;
+        }
+    p = strstr(reply, "\033[6;");
+    if (p != NULL)
+        sscanf(p + 4, "%d;%d", &high, &wide);
+    if (!sixel || high < 9 || wide < 6)
+        return;
+    cw = wide;
+    ch = high;
+    sx = 80 * cw / W;
+    if (sx > 5)
+        sx = 5;
+    sy = PICROWS * ch / (HMAX + 1);
+    if (sy > 2)
+        sy = 2;
+    gfx = sx >= 2 && sy >= 1;
+#endif
+}
 
 static void die(const char *why)
 {
@@ -237,6 +494,8 @@ static void a_all(const char *line)
 {
     int k;
 
+    if (strcmp(line, "Z") == 0)
+        cv_clear();
     for (k = 1; k < np; k++)
         net_line(peer[k], line);
 }
@@ -253,6 +512,8 @@ static void a_span(int col, int y0, int y1, int set, int kind)
         y0 = 0;
     if (y1 > HMAX)
         y1 = HMAX;
+    cv_span(col, y0, y1, set ? kindcol[kind >= 0 && kind < 6 ? kind : 0]
+                              : G_SKY);
     sprintf(line, "S %d %d %d %d %d", col, y0, y1, set, kind);
     a_all(line);
 }
@@ -266,6 +527,8 @@ static void a_ground(int from, int to)
         from = 0;
     if (to >= W)
         to = W - 1;
+    for (c = from; c <= to; c++)
+        cv_column(c, h[c]);
     while (from <= to) {
         n = sprintf(line, "G %d", from);
         for (c = 0; c < 16 && from <= to; c++, from++)
@@ -324,6 +587,7 @@ static void a_msg_but(int but, int row, const char *text)
 
 static void v_line(int line, const char *text)
 {
+    gfx_flush();
     printf("\033[%d;1H\033[K%s", line, text);
     fflush(stdout);
 }
@@ -333,12 +597,12 @@ static void v_goto(int r, int c)
     printf("\033[%d;%dH", 2 + VROWS - 1 - r, c + 1);
 }
 
+static char vtrail[VROWS][VCOLS];       /* where the last shell went */
+
 static char cell(int r, int x)
 {
     int k, base, at;
 
-    if (h[x * 2] > r * VSTEP + 3)
-        return '#';
     for (k = 0; k < np; k++) {
         base = h[tx[k]] / VSTEP;
         at = x - tx[k] / 2;
@@ -348,6 +612,10 @@ static char cell(int r, int x)
             return shield[k] ? (at < 0 ? '[' : ']') : (at < 0 ? '(' : ')');
         }
     }
+    if (h[x * 2] > r * VSTEP + 3)
+        return '#';
+    if (vtrail[r][x])
+        return '.';
     return ' ';
 }
 
@@ -378,6 +646,10 @@ static void render(void)
     printf("\033[H");
     printf("ARTYNET  %s   (first to %d)   Wind %-9s %+d\033[K\n",
            sc, WINS, arrows, wind);
+    if (gfx) {
+        gfx_flush();
+        return;
+    }
     for (r = VROWS - 1; r >= 0; r--) {
         for (x = 0; x < VCOLS; x++)
             putchar(cell(r, x));
@@ -399,7 +671,8 @@ static void show_status(void)
     char status[160], arrows[12], sc[80];
     int k;
 
-    printf("\033[2J");
+    if (!gfx)
+        printf("\033[2J");
     render();
     wind_arrows(arrows);
     scores(sc);
@@ -525,10 +798,12 @@ static void new_round(void)
     }
     wind = rnd(19) - 9;
     ntrail = 0;
+    memset(vtrail, 0, sizeof vtrail);
 }
 
 static void erase_trail(void)
 {
+    memset(vtrail, 0, sizeof vtrail);
     while (ntrail > 0) {
         ntrail--;
         if (trail[ntrail][1] >= h[trail[ntrail][0]])
@@ -571,6 +846,8 @@ static int fly(double x0, double y0, double vx, double vy, int mirv,
             pc = col;
             pr = row;
             a_span(col, row, row + 1, 1, 3);
+            if (row / VSTEP < VROWS)
+                vtrail[row / VSTEP][col / 2] = 1;
             if (ntrail < MAXTRAIL) {
                 trail[ntrail][0] = col;
                 trail[ntrail][1] = row;
@@ -581,19 +858,24 @@ static int fly(double x0, double y0, double vx, double vy, int mirv,
         if (k >= VROWS)
             k = VROWS - 1;
         if (col / 2 != vc || k != vr) {
-            if (vc >= 0) {
+            if (!gfx && vc >= 0) {
                 v_goto(vr, vc);
                 putchar(cell(vr, vc));
             }
             vc = col / 2;
             vr = k;
-            v_goto(vr, vc);
-            putchar(row / VSTEP >= VROWS ? '^' : '*');
+            if (gfx)
+                gfx_flush();
+            else {
+                v_goto(vr, vc);
+                putchar(row / VSTEP >= VROWS ? '^' : '*');
+            }
             fflush(stdout);
             pause_s(0.03);
         }
     }
-    if (vc >= 0) {
+    gfx_flush();
+    if (!gfx && vc >= 0) {
         v_goto(vr, vc);
         putchar(cell(vr, vc));
         fflush(stdout);
@@ -616,6 +898,7 @@ static void disc(double ex, double ey, double rad, int set)
         half = sqrt(rad * rad - dx * dx);
         a_span(c, (int) (ey - half), (int) (ey + half), set, 4);
     }
+    gfx_flush();
 }
 
 /* blast, kills and crater (or dirt pile); returns a mask of dead tanks */
@@ -627,7 +910,7 @@ static int boom(double ex, double ey, double radius, double killr, int dirt)
     disc(ex, ey, radius / 2.0, 1);
     pause_s(0.15);
     disc(ex, ey, radius, 1);
-    for (r = 0; r < VROWS; r++)
+    for (r = 0; r < VROWS && !gfx; r++)
         for (c = 0; c < VCOLS; c++) {
             dx = c * 4.0 + 2.0 - ex;
             dy = r * VSTEP + VSTEP / 2.0 - ey;
@@ -829,6 +1112,8 @@ int main(int argc, char **argv)
             if (strcmp(pname[k], pname[i]) == 0)
                 sprintf(pname[k] + strlen(pname[k]), "%d", k + 1);
     net_call(host ? host : "cpbee", them, me);
+    gfx_probe();
+    cv_clear();
 
     do {
         for (k = 0; k < np; k++) {
