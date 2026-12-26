@@ -8,7 +8,9 @@
  *     ARTYNET [applename] [yourname]
  *
  * Written for DEC C on OpenVMS VAX V7.3 with TCPware (C89); also builds with
- * gcc for testing elsewhere.  TALKD_HOST names the talk daemon's host.
+ * gcc for testing elsewhere, and with Open Watcom for DOS in DOSBox-X (see the
+ * DOS repo), where DOS takes the VAX's place.  TALKD_HOST names the talk
+ * daemon's host.
  *
  * The world is 280 by 160 Apple pixels: 140 ground columns 2 pixels wide,
  * y up from the bottom.  The VT100 shows it as 70 by 18.
@@ -19,7 +21,12 @@
 #include <ctype.h>
 #include <math.h>
 #include <time.h>
-#ifdef __VMS
+#if defined(__DOS__)
+#include <i86.h>
+#include "sockshim.h"
+#define HOSTSIDE "DOS"
+#define HOSTNICK "dos"
+#elif defined(__VMS)
 #include <unixio.h>
 #include <socket.h>
 #include <in.h>
@@ -33,6 +40,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#endif
+#ifndef HOSTSIDE
+#define HOSTSIDE "VAX"
+#define HOSTNICK "vax"
 #endif
 
 #define W       140             /* ground columns                  */
@@ -58,7 +69,7 @@
 #define VAXP    0               /* player on the left, here        */
 #define APL     1               /* player on the right, the Apple  */
 
-static const char *pname[2] = { "VAX", "Apple" };
+static const char *pname[2] = { HOSTSIDE, "Apple" };
 static const char *wname[NW] = { "Baby shell", "Big shell", "MIRV", "Dirt bomb" };
 static const int wprice[NW] = { 0, 300, 500, 150 };
 #define HALF    5               /* a tank is 2*HALF+1 columns wide */
@@ -95,7 +106,9 @@ static void pause_s(double s)
 {
     if (fast)
         return;
-#ifdef __VMS
+#if defined(__DOS__)
+    delay((unsigned) (s * 1000.0));
+#elif defined(__VMS)
     {
         float f = (float) s;
 
@@ -284,7 +297,7 @@ static void render(void)
     memset(arrows, wind < 0 ? '<' : '>', n);
     arrows[n] = '\0';
     printf("\033[H");
-    printf("ARTYNET      VAX %d   Apple %d   (first to %d)    Wind %-9s %+d\033[K\n",
+    printf("ARTYNET      " HOSTSIDE " %d   Apple %d   (first to %d)    Wind %-9s %+d\033[K\n",
            score[VAXP], score[APL], WINS, arrows, wind);
     for (r = VROWS - 1; r >= 0; r--) {
         for (x = 0; x < VCOLS; x++)
@@ -312,7 +325,7 @@ static void show_status(void)
     render();
     memset(arrows, wind < 0 ? '<' : '>', n);
     arrows[n] = '\0';
-    sprintf(status, "VAX %d   Apple %d (you, on the right)   Wind %-9s %+d",
+    sprintf(status, HOSTSIDE " %d   Apple %d (you, on the right)   Wind %-9s %+d",
             score[VAXP], score[APL], arrows, wind);
     a_msg(23, status);
 }
@@ -348,7 +361,7 @@ static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
                 die("The Apple hung up.");
         }
         if (toupper((unsigned char) buf[0]) == 'Q') {
-            a_msg(20, k == APL ? "You gave up." : "The VAX gave up.");
+            a_msg(20, k == APL ? "You gave up." : "The " HOSTSIDE " gave up.");
             net_line(peer, "X");
             die(k == APL ? "The Apple gave up." : "Bye.");
         }
@@ -377,7 +390,7 @@ static void shop(int k)
                 wprice[W_DIRT], inv[k][W_DIRT], SHIELD_PRICE,
                 shield[k] ? "have one" : "none");
         if (k == VAXP) {
-            a_msg(20, "The VAX is shopping...");
+            a_msg(20, "The " HOSTSIDE " is shopping...");
             a_msg(21, "");
             v_line(21, l1);
             v_line(22, l2);
@@ -667,7 +680,7 @@ static void turn(int who)
 int main(int argc, char **argv)
 {
     const char *them = argc > 1 ? argv[1] : "arty";
-    const char *me = argc > 2 ? argv[2] : "vax";
+    const char *me = argc > 2 ? argv[2] : HOSTNICK;
     const char *host = getenv("TALKD_HOST");
     char text[100];
     int who, k, i, again, round = 0;
@@ -724,8 +737,8 @@ int main(int argc, char **argv)
             both(1, "");
             pause_s(3.0);
         }
-        sprintf(text, "%s WINS THE MATCH!  VAX %d, Apple %d.",
-                score[VAXP] > score[APL] ? "VAX" : "APPLE",
+        sprintf(text, "%s WINS THE MATCH!  " HOSTSIDE " %d, Apple %d.",
+                score[VAXP] > score[APL] ? HOSTSIDE : "APPLE",
                 score[VAXP], score[APL]);
         both(0, text);
         ask(VAXP, "Play again? 1 = yes", 0, 0, 1, &again);
