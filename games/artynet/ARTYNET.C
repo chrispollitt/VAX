@@ -115,9 +115,10 @@ static int ctl = -1, peer[NPMAX] = { -1, -1, -1 };
 #define PICROW   2              /* screen line where the picture starts   */
 #define PICROWS  19             /* ... and how many lines it may use      */
 
-static const char *gpal[NCOL] = {       /* red;green;blue, percent */
-    "0;0;0", "0;0;67", "67;33;0", "33;100;33", "100;33;33", "33;100;100",
-    "100;100;33", "100;33;100", "100;100;100" };
+/* red;green;blue, percent: the colours the Apple's screen shows */
+static const char *gpal[NCOL] = {
+    "0;0;0", "13;21;83", "38;30;0", "27;78;0", "98;35;11", "5;63;100",
+    "87;81;8", "95;16;90", "100;100;100" };
 static const unsigned char kindcol[6] = { 8, 4, 5, 6, 6, 7 };
 
 static int gfx;                         /* drawing with Sixel?             */
