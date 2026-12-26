@@ -208,7 +208,9 @@ static void net_call(const char *host, const char *them, const char *me)
 
 /* ------------------------------------------------- the Apple's screen */
 
-static void a_span(int col, int y0, int y1, int set)
+/* kind is only for colour: 1 and 2 the tanks, 3 the trail, 4 a blast.  The
+ * Apple ignores it. */
+static void a_span(int col, int y0, int y1, int set, int kind)
 {
     char line[40];
 
@@ -218,7 +220,7 @@ static void a_span(int col, int y0, int y1, int set)
         y0 = 0;
     if (y1 > HMAX)
         y1 = HMAX;
-    sprintf(line, "S %d %d %d %d", col, y0, y1, set);
+    sprintf(line, "S %d %d %d %d %d", col, y0, y1, set, kind);
     net_line(peer, line);
 }
 
@@ -246,12 +248,12 @@ static void a_tank(int k)
     if (!alive[k])
         return;
     for (dx = -HALF; dx <= HALF; dx++) {
-        a_span(tx[k] + dx, h[tx[k]], h[tx[k]] + prof[dx + HALF] - 1, 1);
+        a_span(tx[k] + dx, h[tx[k]], h[tx[k]] + prof[dx + HALF] - 1, 1, k + 1);
         if (shield[k])
-            a_span(tx[k] + dx, h[tx[k]] + 17, h[tx[k]] + 18, 1);
+            a_span(tx[k] + dx, h[tx[k]] + 17, h[tx[k]] + 18, 1, k + 1);
     }
     for (dx = 1; dx <= 5; dx++)         /* the barrel */
-        a_span(tx[k] + face * dx, h[tx[k]] + 8 + dx, h[tx[k]] + 9 + dx, 1);
+        a_span(tx[k] + face * dx, h[tx[k]] + 8 + dx, h[tx[k]] + 9 + dx, 1, k + 1);
 }
 
 static void a_msg(int row, const char *text)
@@ -446,7 +448,7 @@ static void erase_trail(void)
     while (ntrail > 0) {
         ntrail--;
         if (trail[ntrail][1] >= h[trail[ntrail][0]])
-            a_span(trail[ntrail][0], trail[ntrail][1], trail[ntrail][1] + 1, 0);
+            a_span(trail[ntrail][0], trail[ntrail][1], trail[ntrail][1] + 1, 0, 0);
     }
 }
 
@@ -484,7 +486,7 @@ static int fly(double x0, double y0, double vx, double vy, int mirv,
         if ((col != pc || abs(row - pr) >= 2) && row < HMAX) {
             pc = col;
             pr = row;
-            a_span(col, row, row + 1, 1);
+            a_span(col, row, row + 1, 1, 3);
             if (ntrail < MAXTRAIL) {
                 trail[ntrail][0] = col;
                 trail[ntrail][1] = row;
@@ -528,7 +530,7 @@ static void disc(double ex, double ey, double rad, int set)
         if (dx * dx > rad * rad)
             continue;
         half = sqrt(rad * rad - dx * dx);
-        a_span(c, (int) (ey - half), (int) (ey + half), set);
+        a_span(c, (int) (ey - half), (int) (ey + half), set, 4);
     }
 }
 
