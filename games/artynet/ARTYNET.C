@@ -21,6 +21,10 @@
  * y up from the bottom.  A terminal that answers that it can draw Sixel (and
  * says how big its character cells are) shows it in colour; any other shows
  * it as 70 by 18 characters.  Define ARTY_TEXT to force the characters.
+ *
+ * Every screen has the same four lines under the picture: news, chat, what you
+ * are asked (or who is awaited), and the score.  Press T at any time to say
+ * something to everyone.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +34,7 @@
 #include <time.h>
 #if defined(__DOS__)
 #include <i86.h>
+#include <conio.h>
 #include "sockshim.h"
 #define HOSTSIDE "DOS"
 #define HOSTNICK "dos"
@@ -112,7 +117,7 @@ static int ctl = -1, peer[NPMAX] = { -1, -1, -1 };
 #define G_GROUND 2
 #define G_GRASS  3
 #define NCOL     9
-#define PICROW   2              /* screen line where the picture starts   */
+#define PICROW   1              /* screen line where the picture starts   */
 #define PICROWS  19             /* ... and how many lines it may use      */
 
 /* red;green;blue, percent: the colours the Apple's screen shows */
@@ -356,9 +361,13 @@ static void gfx_probe(void)
 #endif
 }
 
+static void key_done(void);
+
 static void die(const char *why)
 {
     int k;
+
+    key_done();
 
     printf("\033[24;1H\n%s\n", why);
     for (k = 1; k < NPMAX; k++)
@@ -462,7 +471,7 @@ static void net_call(const char *host, char them[NPMAX][48], const char *me)
     for (k = 1; k < np; k++) {
         sprintf(line, "CALL c%d %.40s", k, them[k]);
         net_line(ctl, line);
-        printf("Challenging %s.  Answer Y there...\n", them[k]);
+        printf("ARTYNET server: challenging %s.  Answer Y there...\n", them[k]);
     }
     for (waiting = np - 1; waiting > 0;) {
         fflush(stdout);
@@ -482,7 +491,7 @@ static void net_call(const char *host, char them[NPMAX][48], const char *me)
         sprintf(line, "ATTACH %s", token);
         net_line(peer[k], line);
         net_line(peer[k], "Z");
-        sprintf(line, "M 20 You are in, %.12s.", pname[k]);
+        sprintf(line, "M 20 You are in, %.12s.  Press T to talk.", pname[k]);
         net_line(peer[k], line);
         waiting--;
     }
@@ -586,16 +595,25 @@ static void a_msg_but(int but, int row, const char *text)
 
 /* --------------------------------------------------- the VT100 screen */
 
-static void v_line(int line, const char *text)
+#define NEWS     0              /* the lines under the picture */
+#define CHAT     1
+#define ASKL     2
+#define SCORE    3
+
+static char hline[4][100];      /* what this screen's four say */
+
+static void v_line(int n, const char *text)
 {
+    if (text != hline[n])
+        sprintf(hline[n], "%.79s", text);
     gfx_flush();
-    printf("\033[%d;1H\033[K%s", line, text);
+    printf("\033[%d;1H\033[K%s", 21 + n, hline[n]);
     fflush(stdout);
 }
 
 static void v_goto(int r, int c)
 {
-    printf("\033[%d;%dH", 2 + VROWS - 1 - r, c + 1);
+    printf("\033[%d;%dH", 1 + VROWS - 1 - r, c + 1);
 }
 
 static char vtrail[VROWS][VCOLS];       /* where the last shell went */
@@ -639,18 +657,13 @@ static void wind_arrows(char *out)
 
 static void render(void)
 {
-    char arrows[12], sc[80];
     int r, x;
 
-    wind_arrows(arrows);
-    scores(sc);
-    printf("\033[H");
-    printf("ARTYNET  %s   (first to %d)   Wind %-9s %+d\033[K\n",
-           sc, WINS, arrows, wind);
     if (gfx) {
         gfx_flush();
         return;
     }
+    printf("\033[H");
     for (r = VROWS - 1; r >= 0; r--) {
         for (x = 0; x < VCOLS; x++)
             putchar(cell(r, x));
@@ -659,10 +672,10 @@ static void render(void)
     fflush(stdout);
 }
 
-/* a message all players see; n is 0 or 1 */
+/* a line all players see; n is NEWS, CHAT or ASKL */
 static void both(int n, const char *text)
 {
-    v_line(21 + n, text);
+    v_line(n, text);
     a_msg_but(0, 20 + n, text);
 }
 
@@ -677,10 +690,17 @@ static void show_status(void)
     render();
     wind_arrows(arrows);
     scores(sc);
-    for (k = 1; k < np; k++) {
-        sprintf(status, "%s  (you: %s)  Wind %-9s %+d", sc, seat[k], arrows, wind);
-        a_msg_to(k, 23, status);
+    for (k = 0; k < np; k++) {
+        sprintf(status, "%s  (first to %d)  (you: %s, %s)  Wind %-9s %+d", sc,
+                WINS, seat[k], k == HOSTP ? "server" : "client", arrows, wind);
+        if (k == HOSTP)
+            v_line(SCORE, status);
+        else
+            a_msg_to(k, 20 + SCORE, status);
     }
+    v_line(NEWS, hline[NEWS]);
+    v_line(CHAT, hline[CHAT]);
+    v_line(ASKL, hline[ASKL]);
 }
 
 /* draw everything on every screen */
@@ -693,6 +713,199 @@ static void redraw(void)
 
 /* ------------------------------------------------------------- asking */
 
+#ifndef __VMS
+#ifndef __DOS__
+static struct termios kept;
+static int raw_keys, key_eof;
+#endif
+#endif
+
+static void key_done(void)
+{
+#if !defined(__VMS) && !defined(__DOS__)
+    if (raw_keys)
+        tcsetattr(0, TCSANOW, &kept);
+    raw_keys = 0;
+#endif
+}
+
+/* keys are taken one at a time from here on, and echoed by us */
+static void key_start(void)
+{
+#if !defined(__VMS) && !defined(__DOS__)
+    struct termios t;
+
+    if (isatty(0) && tcgetattr(0, &kept) == 0) {
+        t = kept;
+        t.c_lflag &= ~(ICANON | ECHO);
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &t);
+        raw_keys = 1;
+    }
+#endif
+}
+
+/* the next key, or -1 after a short wait with none */
+static int key_get(void)
+{
+#if defined(__DOS__)
+    if (kbhit()) {
+        int c = getch();
+
+        if (c != 0)
+            return c;
+        getch();
+    }
+    delay(50);
+    return -1;
+#elif defined(__VMS)
+    static unsigned short chan;
+    unsigned short iosb[4];
+    float tick = (float) 0.1;
+    char c;
+
+    if (!chan) {
+        $DESCRIPTOR(dev, "SYS$COMMAND");
+
+        if (!(sys$assign(&dev, &chan, 0, 0) & 1))
+            die("Cannot read the keyboard.");
+    }
+    if ((sys$qiow(0, chan, IO$_TTYREADALL | IO$M_NOECHO | IO$M_TIMED, iosb,
+                  0, 0, &c, 1, 0, 0, 0, 0) & 1) && (iosb[0] & 1))
+        return (unsigned char) c;
+    lib$wait(&tick);
+    return -1;
+#else
+    fd_set in;
+    struct timeval t;
+    unsigned char c;
+
+    t.tv_sec = 0;
+    t.tv_usec = 100000;
+    FD_ZERO(&in);
+    if (!key_eof)
+        FD_SET(0, &in);
+    if (select(1, &in, NULL, NULL, &t) <= 0)
+        return -1;
+    if (read(0, &c, 1) != 1) {
+        key_eof = 1;
+        return 4;               /* end of input: give up when asked */
+    }
+    return c;
+#endif
+}
+
+/* has a player sent something (or gone)? */
+static int sock_ready(int s)
+{
+#if defined(__DOS__)
+    return shim_ready(s);
+#elif defined(__VMS)
+    /* spelled out as in HTTPD.C, which is known to work with TCPware */
+    unsigned long rd[8];
+    struct { long sec, usec; } t;
+
+    memset(rd, 0, sizeof rd);
+    rd[s / 32] |= 1UL << (s % 32);
+    t.sec = t.usec = 0;
+    return select(s + 1, (void *) rd, 0, 0, (void *) &t) > 0;
+#else
+    fd_set in;
+    struct timeval t;
+
+    t.tv_sec = 0;
+    t.tv_usec = 0;
+    FD_ZERO(&in);
+    FD_SET(s, &in);
+    return select(s + 1, &in, NULL, NULL, &t) > 0;
+#endif
+}
+
+/* what someone said, for everyone; control characters are not passed on */
+static void chat(int k, const char *said)
+{
+    char text[100];
+    int n;
+
+    sprintf(text, "%.12s: ", pname[k]);
+    for (n = (int) strlen(text); *said && n < 79; said++)
+        if (*said >= ' ' && *said < 127)
+            text[n++] = *said;
+    text[n] = '\0';
+    both(CHAT, text);
+}
+
+/* Wait until player k answers the question q, passing on whatever anyone says
+ * meanwhile.  The host's own line is edited here. */
+static void wait_answer(int k, const char *q, char *answer, int max)
+{
+    char line[200], typed[80], waiting[60];
+    int n = 0, saying = 0, c, p, show = 1;
+
+    sprintf(waiting, "Waiting for %s...", pname[k]);
+    for (;;) {
+        if (show) {
+            typed[n] = '\0';
+            if (saying)
+                sprintf(line, "Say: %s", typed);
+            else if (k == HOSTP)
+                sprintf(line, "%s%s", q, typed);
+            else
+                strcpy(line, waiting);
+            v_line(ASKL, line);
+            show = 0;
+        }
+        for (p = 1; p < np; p++)
+            while (sock_ready(peer[p])) {
+                if (!net_read(peer[p], line, sizeof line)) {
+                    sprintf(line, "%s hung up.", pname[p]);
+                    die(line);
+                }
+                if (strncmp(line, "T ", 2) == 0) {
+                    chat(p, line + 2);
+                    show = 1;       /* puts the cursor back */
+                } else if (p == k) {
+                    sprintf(answer, "%.*s", max - 1, line);
+                    return;
+                }
+            }
+        c = key_get();
+        if (c < 0)
+            continue;
+        show = 1;
+        if (saying) {
+            if (c == '\r' || c == '\n') {
+                typed[n] = '\0';
+                if (n)
+                    chat(HOSTP, typed);
+                saying = n = 0;
+            } else if (c == 27)
+                saying = n = 0;
+            else if ((c == 8 || c == 127) && n > 0)
+                n--;
+            else if (c >= ' ' && c < 127 && n < 60)
+                typed[n++] = (char) c;
+        } else if ((c == 't' || c == 'T') && n == 0)
+            saying = 1;
+        else if (c == 3 || c == 4 || c == 25) {
+            if (k == HOSTP || c != 4) {
+                strcpy(answer, "q");
+                return;
+            }
+        } else if (k != HOSTP)
+            continue;
+        else if (c == '\r' || c == '\n') {
+            typed[n] = '\0';
+            strcpy(answer, typed);
+            return;
+        } else if ((c == 8 || c == 127) && n > 0)
+            n--;
+        else if (c >= ' ' && c < 127 && n < 10)
+            typed[n++] = (char) c;
+    }
+}
+
 /* 0 with *out set, or ends the game if the player types Q or leaves */
 static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
 {
@@ -701,27 +914,20 @@ static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
 
     for (;;) {
         sprintf(q, "%s (%d-%d) [%d]: ", prompt, lo, hi, def);
-        if (k == HOSTP) {
-            v_line(23, q);
-            if (!fgets(buf, sizeof buf, stdin))
-                buf[0] = 'q';
-        } else {
-            sprintf(text, "Waiting for %s...", pname[k]);
-            v_line(23, text);
+        sprintf(text, "Waiting for %s...", pname[k]);
+        a_msg_but(k, 20 + ASKL, text);
+        if (k != HOSTP) {
             sprintf(cmd, "Q %.110s", q);
             net_line(peer[k], cmd);
-            if (!net_read(peer[k], buf, sizeof buf)) {
-                sprintf(text, "%s hung up.", pname[k]);
-                die(text);
-            }
         }
+        wait_answer(k, q, buf, (int) sizeof buf);
         if (toupper((unsigned char) buf[0]) == 'Q') {
             sprintf(text, "%s gave up.", pname[k]);
-            a_msg_but(0, 20, text);
+            a_msg_but(0, 20 + NEWS, text);
             a_all("X");
             die(k == HOSTP ? "Bye." : text);
         }
-        if (buf[0] == '\n' || buf[0] == '\0') {
+        if (buf[0] == '\0') {
             *out = def;
             return;
         }
@@ -735,30 +941,24 @@ static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
 
 static void shop(int k)
 {
-    char l1[100], l2[100], wait[60];
+    char list[100], wait[60];
     int c;
 
     sprintf(wait, "%s is shopping...", pname[k]);
 
     for (;;) {
-        sprintf(l1, "SHOP  $%d   1) Big $%d (%d)  2) MIRV $%d (%d)",
-                cash[k], wprice[W_BIG], inv[k][W_BIG],
-                wprice[W_MIRV], inv[k][W_MIRV]);
-        sprintf(l2, "3) Dirt $%d (%d)  4) Shield $%d (%s)   0) Fight",
-                wprice[W_DIRT], inv[k][W_DIRT], SHIELD_PRICE,
-                shield[k] ? "have one" : "none");
-        a_msg_but(k, 20, wait);
-        a_msg_but(k, 21, "");
-        if (k == HOSTP) {
-            v_line(21, l1);
-            v_line(22, l2);
-        } else {
-            v_line(21, wait);
-            v_line(22, "");
-            a_msg_to(k, 20, l1);
-            a_msg_to(k, 21, l2);
+        sprintf(list, "SHOP $%d  1)Big $%d(%d) 2)MIRV $%d(%d) 3)Dirt $%d(%d) "
+                "4)Shield $%d(%s)", cash[k], wprice[W_BIG], inv[k][W_BIG],
+                wprice[W_MIRV], inv[k][W_MIRV], wprice[W_DIRT],
+                inv[k][W_DIRT], SHIELD_PRICE, shield[k] ? "yes" : "no");
+        a_msg_but(k, 20 + NEWS, wait);
+        if (k == HOSTP)
+            v_line(NEWS, list);
+        else {
+            v_line(NEWS, wait);
+            a_msg_to(k, 20 + NEWS, list);
         }
-        ask(k, "Buy which", 0, 0, 4, &c);
+        ask(k, "Buy which, 0 = fight", 0, 0, 4, &c);
         if (c == 0)
             return;
         if (c <= 3 && cash[k] >= wprice[c]) {
@@ -1002,22 +1202,21 @@ static int shoot(int who, int ang, int pw, int wp)
 
 /* ---------------------------------------------------------------- game */
 
+static char result[80];         /* how the last shot went */
+
 static void turn(int who)
 {
-    char text[100];
+    char text[160], stock[80];
     int wp = 1, d, dead, dir, k, t = -1;
 
-    sprintf(text, "%s to fire.", pname[who]);
-    both(0, text);
-    sprintf(text, "$%d  Shield:%s  Weapons: 1 Baby  2 Big(%d)  3 MIRV(%d)  4 Dirt(%d)",
-            cash[who], shield[who] ? "yes" : "no", inv[who][W_BIG],
-            inv[who][W_MIRV], inv[who][W_DIRT]);
-    if (who == HOSTP)
-        v_line(22, text);
-    else
-        a_msg_to(who, 21, text);
+    sprintf(text, "%s%s%s to fire.", result, result[0] ? "  " : "", pname[who]);
+    both(NEWS, text);
+    result[0] = '\0';
+    sprintf(stock, "$%d Shield:%s Big:%d MIRV:%d Dirt:%d  Weapon", cash[who],
+            shield[who] ? "yes" : "no", inv[who][W_BIG], inv[who][W_MIRV],
+            inv[who][W_DIRT]);
     for (;;) {
-        ask(who, "Weapon", 1, 1, NW, &wp);
+        ask(who, stock, 1, 1, NW, &wp);
         if (wp == 1 || inv[who][wp - 1] > 0)
             break;
     }
@@ -1031,9 +1230,8 @@ static void turn(int who)
     ask(who, "Power", lastpow[who], 1, 100, &lastpow[who]);
     sprintf(text, "%s fires a %s: angle %d, power %d", pname[who], wname[wp],
             lastang[who], lastpow[who]);
-    both(0, text);
-    both(1, "");
-    v_line(23, "");
+    both(NEWS, text);
+    both(ASKL, "");
     dir = (who == RIGHTP) != (lastang[who] > 90) ? -1 : 1;
     dead = shoot(who, lastang[who], lastpow[who], wp);
     if (!dead) {
@@ -1049,7 +1247,8 @@ static void turn(int who)
             sprintf(text, "%s's shell landed %d columns %s%s%s.", pname[who],
                     abs(d), d < 0 ? "short" : "long", np > 2 ? " of " : "",
                     np > 2 ? pname[t] : "");
-        both(1, text);
+        sprintf(result, "%.79s", text);
+        both(NEWS, text);
         pause_s(2.0);
     }
 }
@@ -1114,6 +1313,7 @@ int main(int argc, char **argv)
                 sprintf(pname[k] + strlen(pname[k]), "%d", k + 1);
     net_call(host ? host : "cpbee", them, me);
     gfx_probe();
+    key_start();
     cv_clear();
 
     do {
@@ -1129,10 +1329,15 @@ int main(int argc, char **argv)
         for (best = 0; score[best] < WINS;) {
             printf("\033[2J");
             a_all("Z");
+            v_line(CHAT, hline[CHAT]);
+            a_msg_but(0, 20 + CHAT, hline[CHAT]);
             for (k = 0; k < np; k++)
                 shop(k);
             new_round();
             a_all("Z");
+            a_msg_but(0, 20 + CHAT, hline[CHAT]);
+            result[0] = '\0';
+            hline[NEWS][0] = hline[ASKL][0] = '\0';
             redraw();
             who = round++ % np;
             while (living() > 1) {
@@ -1162,13 +1367,13 @@ int main(int argc, char **argv)
                 if (score[i] > score[best])
                     best = i;
             }
-            both(0, text);
-            both(1, "");
+            both(NEWS, text);
+            both(ASKL, "");
             pause_s(3.0);
         }
         sprintf(text, "%s WINS THE MATCH!  ", pname[best]);
         scores(text + strlen(text));
-        both(0, text);
+        both(NEWS, text);
         ask(HOSTP, "Play again? 1 = yes", 0, 0, 1, &again);
     } while (again);
 

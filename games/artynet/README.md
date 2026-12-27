@@ -21,6 +21,13 @@ In a three-way game the last tank standing wins the round.  The middle gunner
 fires either way: angles under 90 go right, over 90 go left.  A game hosted
 from DOS is limited to two players.
 
+## Talking
+
+Press `T` at any time on any screen, type, and press Return: everyone sees it
+(Esc drops it).  Under the picture every screen shows the same four lines: news,
+chat, the question or who is awaited, and the score, with your seat and whether
+you are the server (`ARTYNET`) or a client (`ARTY`).
+
 ## The picture
 
 On a terminal that can draw Sixel, `ARTYNET` shows the field in colour; it asks
