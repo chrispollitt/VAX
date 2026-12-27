@@ -595,6 +595,41 @@ static void a_msg_but(int but, int row, const char *text)
 
 /* --------------------------------------------------- the VT100 screen */
 
+/* the welcome is the first NSHORT lines of the help */
+#define NSHORT  8
+static const char *help_text[] = {
+    "ARTILLERY  version 1.0, December 2026",
+    "by Chris Pollitt and Claude",
+    "",
+    "Keys:  T        talk to everyone (Return sends, Esc drops it)",
+    "       H or ?   help",
+    "       Return   take the value in [brackets]",
+    "       Q        give up: type it when asked for a number, then Return",
+    "       Esc      leave (in ARTY, the client)",
+    "",
+    "Artillery duels are among the oldest computer games, around since the 1970s.",
+    "Scorched Earth and Worms are later cousins.  This one began as ARTY on a VAX:",
+    "a VT100 duel with a CPU gunner.  Now a VAX, an Apple II under CP/M and a DOS",
+    "PC fight it out over the network, meeting at the talk daemon on cpbee.",
+    "",
+    "Pick a weapon, angle and power.  Wind pushes the shell and blasts dig craters.",
+    "Shop between rounds.  Last tank standing wins the round, first to 3 the match.",
+    "The middle tank fires right under 90 degrees, left over 90.",
+};
+#define NHELP   ((int) (sizeof help_text / sizeof help_text[0]))
+
+static int helping;             /* the help page is up             */
+static int shown;               /* a round's field is on screen    */
+
+static void page(int lines)
+{
+    int i;
+
+    printf("\033[2J\033[H");
+    for (i = 0; i < lines; i++)
+        printf("%s\n", help_text[i]);
+}
+
 #define NEWS     0              /* the lines under the picture */
 #define CHAT     1
 #define ASKL     2
@@ -606,6 +641,8 @@ static void v_line(int n, const char *text)
 {
     if (text != hline[n])
         sprintf(hline[n], "%.79s", text);
+    if (helping)
+        return;
     gfx_flush();
     printf("\033[%d;1H\033[K%s", 21 + n, hline[n]);
     fflush(stdout);
@@ -708,8 +745,34 @@ static void redraw(void)
 {
     a_ground(0, W - 1);
     a_tanks();
+    shown = 1;
     show_status();
 }
+
+static void help_open(void)
+{
+    helping = 1;
+    page(NHELP);
+    printf("\nPress any key to go back.");
+    fflush(stdout);
+}
+
+static void help_close(void)
+{
+    int n;
+
+    if (!helping)
+        return;
+    helping = 0;
+    printf("\033[2J");
+    if (gfx)
+        gfx_dirty();
+    if (gfx || shown)
+        render();
+    for (n = 0; n < 4; n++)
+        v_line(n, hline[n]);
+}
+
 
 /* ------------------------------------------------------------- asking */
 
@@ -796,6 +859,31 @@ static int key_get(void)
 #endif
 }
 
+/* before anyone is called: who we are, and the keys */
+static void welcome(void)
+{
+    int c, lines = NSHORT;
+
+    if (fast)
+        return;
+    key_start();
+    for (;;) {
+        page(lines);
+        printf("\nPress a key to challenge the other players%s.",
+               lines == NSHORT ? ", or H for more" : "");
+        fflush(stdout);
+        while ((c = key_get()) < 0)
+            ;
+        if (c != 'h' && c != 'H' && c != '?')
+            break;
+        lines = NHELP;
+    }
+    key_done();
+    printf("\n");
+    if (c == 'q' || c == 'Q' || c == 3)
+        die("Bye.");
+}
+
 /* has a player sent something (or gone)? */
 static int sock_ready(int s)
 {
@@ -866,6 +954,7 @@ static void wait_answer(int k, const char *q, char *answer, int max)
                     chat(p, line + 2);
                     show = 1;       /* puts the cursor back */
                 } else if (p == k) {
+                    help_close();
                     sprintf(answer, "%.*s", max - 1, line);
                     return;
                 }
@@ -874,6 +963,10 @@ static void wait_answer(int k, const char *q, char *answer, int max)
         if (c < 0)
             continue;
         show = 1;
+        if (helping) {
+            help_close();
+            continue;
+        }
         if (saying) {
             if (c == '\r' || c == '\n') {
                 typed[n] = '\0';
@@ -886,7 +979,9 @@ static void wait_answer(int k, const char *q, char *answer, int max)
                 n--;
             else if (c >= ' ' && c < 127 && n < 60)
                 typed[n++] = (char) c;
-        } else if ((c == 't' || c == 'T') && n == 0)
+        } else if (c == 'h' || c == 'H' || c == '?')
+            help_open();
+        else if ((c == 't' || c == 'T') && n == 0)
             saying = 1;
         else if (c == 3 || c == 4 || c == 25) {
             if (k == HOSTP || c != 4) {
@@ -1311,6 +1406,7 @@ int main(int argc, char **argv)
         for (i = 0; i < k; i++)
             if (strcmp(pname[k], pname[i]) == 0)
                 sprintf(pname[k] + strlen(pname[k]), "%d", k + 1);
+    welcome();
     net_call(host ? host : "cpbee", them, me);
     gfx_probe();
     key_start();
@@ -1329,6 +1425,7 @@ int main(int argc, char **argv)
         for (best = 0; score[best] < WINS;) {
             printf("\033[2J");
             a_all("Z");
+            shown = 0;
             v_line(CHAT, hline[CHAT]);
             a_msg_but(0, 20 + CHAT, hline[CHAT]);
             for (k = 0; k < np; k++)
