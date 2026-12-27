@@ -1625,6 +1625,8 @@ static void nickname(const char *them, char *out)
         strcpy(out, "CPM");
     else if (strcmp(who, "dos") == 0)
         strcpy(out, "DOS");
+    else if (strcmp(who, "ti") == 0)
+        strcpy(out, "TI");
     else
         strcpy(out, who);
 }
