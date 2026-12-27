@@ -81,3 +81,9 @@ directory, or fail quietly for a guest.
   games here draw a fixed 80x24 screen and ignore the size.
 * Saved games (Frotz `.QZL`, ZK `.ZKO`) go to the player's default directory; for the guest that is `[VMSGUEST.TEMP]`
   (see `../guest`).
+
+## ARTYNET
+
+The network artillery server lives in `[GAMES.ARTYNET]` (source and build in
+`artynet/`); `GAMES_SETUP` defines the `ARTYNET` command for it.
+`../admin/TIDY.COM` moves it there from SYSTEM's home directory.

@@ -13,6 +13,7 @@ $ !
 $ PROC = F$ENVIRONMENT("PROCEDURE")
 $ DIR  = F$PARSE(PROC,,,"DEVICE") + F$PARSE(PROC,,,"DIRECTORY")
 $ ZD   = F$EXTRACT(0,F$LENGTH(DIR) - 1,DIR) + ".ZCODE]"
+$ AD   = F$EXTRACT(0,F$LENGTH(DIR) - 1,DIR) + ".ARTYNET]"
 $ DEFINE/NOLOG GAMES 'DIR'
 $ DEFINE/NOLOG ZCODE 'ZD'
 $ GAMES  == "@" + DIR + "GAMES"
@@ -24,4 +25,5 @@ $ LIFE   == "$" + DIR + "LIFE.EXE"
 $ TETRIS == "$" + DIR + "TETRIS.EXE"
 $ ZK     == "$" + DIR + "ZK.EXE"
 $ FROTZ  == "$" + DIR + "VAXFROTZ.EXE"
+$ ARTYNET == "$" + AD + "ARTYNET.EXE"   ! network artillery: ARTYNET cpm,dos
 $ EXIT
