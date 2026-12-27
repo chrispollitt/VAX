@@ -23,12 +23,18 @@ from DOS is limited to two players.
 
 ## Talking
 
-`H` or `?` shows the keys and a little history (version 1.0).
+`H` or `?` shows the keys and a little history (version 1.1).
 
 Press `T` at any time on any screen, type, and press Return: everyone sees it
 (Esc drops it).  Under the picture every screen shows the same four lines: news,
 chat, the question or who is awaited, and the score, with your seat and whether
 you are the server (`ARTYNET`) or a client (`ARTY`).
+
+## Effects
+
+A flag in the middle of the sky flaps downwind, longer in a stronger wind.  A
+blast flashes and throws up debris.  The Apple and DOS players hear the shot,
+the whistle and the bang; a VT100 rings its bell for the bang.
 
 ## The picture
 

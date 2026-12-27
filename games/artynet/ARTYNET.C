@@ -500,12 +500,16 @@ static void net_call(const char *host, char them[NPMAX][48], const char *me)
 /* ------------------------------------------- the other players' screens */
 
 /* the same line to all of them */
+static void flag_cleared(void);
+
 static void a_all(const char *line)
 {
     int k;
 
-    if (strcmp(line, "Z") == 0)
+    if (strcmp(line, "Z") == 0) {
         cv_clear();
+        flag_cleared();
+    }
     for (k = 1; k < np; k++)
         net_line(peer[k], line);
 }
@@ -575,6 +579,76 @@ static void a_tanks(void)
 }
 
 /* a message on one player's screen */
+/* Sounds: "N F" a shot, "N W row" the whistle at that height, "N B" a bang.
+ * A VT100 only has its bell, for the bang. */
+static void a_sound(int what, int row)
+{
+    char line[20];
+
+    if (what == 'W')
+        sprintf(line, "N W %d", row);
+    else
+        sprintf(line, "N %c", what);
+    a_all(line);
+#ifdef __DOS__
+    if (fast)
+        return;
+    if (what == 'B') {
+        int i;
+
+        for (i = 0; i < 25; i++) {
+            sound(40 + rand() % 200);
+            delay(12);
+        }
+    } else {
+        sound(what == 'F' ? 120 : 500 + row * 8);
+        delay(what == 'F' ? 60 : 20);
+    }
+    nosound();
+#else
+    if (what == 'B') {
+        putchar('\a');
+        fflush(stdout);
+    }
+#endif
+}
+
+/* The wind flag: a pole in the middle of the sky, its cloth blowing downwind,
+ * longer in a stronger wind. */
+#define FLAGX    70             /* column of the pole            */
+#define FLAGLOW  138
+#define FLAGTOP  158
+static int fdir = 1, flen, phase;       /* what is on the screens */
+
+static void flag_cleared(void)
+{
+    flen = 0;
+}
+
+static void flag_draw(void)
+{
+    static const int wave[4] = { 0, 2, 0, -2 };
+    int dir = wind < 0 ? -1 : 1;
+    int len = wind ? abs(wind) + 2 : 1;
+    int i, col, lo, hi;
+
+    if (flen > 0 && (dir != fdir || len < flen))    /* clear the old cloth */
+        for (i = dir != fdir ? 1 : len + 1; i <= flen; i++)
+            a_span(FLAGX + fdir * i, FLAGLOW, FLAGTOP, 0, 0);
+    fdir = dir;
+    flen = len;
+    for (i = 1; i <= len; i++) {
+        col = FLAGX + dir * i;
+        lo = wind ? 148 + wave[(i + 4 - phase % 4) % 4] : 143;
+        hi = wind ? lo + 7 : FLAGTOP;
+        a_span(col, FLAGLOW, lo - 1, 0, 0);
+        a_span(col, lo, hi, 1, 3);
+        if (hi < FLAGTOP)
+            a_span(col, hi + 1, FLAGTOP, 0, 0);
+    }
+    a_span(FLAGX, FLAGLOW, FLAGTOP, 1, 0);
+}
+
 static void a_msg_to(int k, int row, const char *text)
 {
     char line[120];
@@ -598,7 +672,7 @@ static void a_msg_but(int but, int row, const char *text)
 /* the welcome is the first NSHORT lines of the help */
 #define NSHORT  8
 static const char *help_text[] = {
-    "ARTILLERY  version 1.0, December 2026",
+    "ARTILLERY  version 1.1, December 2026",
     "by Chris Pollitt and Claude",
     "",
     "Keys:  T        talk to everyone (Return sends, Esc drops it)",
@@ -672,7 +746,33 @@ static char cell(int r, int x)
         return '#';
     if (vtrail[r][x])
         return '.';
+    if (r >= 15) {                      /* the flag, at the top */
+        if (x == FLAGX / 2)
+            return '|';
+        at = (x - FLAGX / 2) * (wind < 0 ? -1 : 1);
+        if (r == VROWS - 1 && wind && at >= 1 && at <= abs(wind) / 2 + 1)
+            return ((at + phase) & 1) ? '~' : '-';
+    }
     return ' ';
+}
+
+/* one flap of the flag, leaving the cursor where it was */
+static void flap(void)
+{
+    int c;
+
+    phase++;
+    printf("\0337");
+    flag_draw();
+    if (gfx)
+        gfx_flush();
+    else
+        for (c = FLAGX / 2 - 7; c <= FLAGX / 2 + 7; c++) {
+            v_goto(VROWS - 1, c);
+            putchar(cell(VROWS - 1, c));
+        }
+    printf("\0338");
+    fflush(stdout);
 }
 
 /* "VAX 1   Apple 0   DOS 0" */
@@ -745,6 +845,7 @@ static void redraw(void)
 {
     a_ground(0, W - 1);
     a_tanks();
+    flag_draw();
     shown = 1;
     show_status();
 }
@@ -926,10 +1027,16 @@ static void chat(int k, const char *said)
 
 /* Wait until player k answers the question q, passing on whatever anyone says
  * meanwhile.  The host's own line is edited here. */
+#ifdef __DOS__
+#define FLAPTICKS 10            /* key_get's short waits between flaps */
+#else
+#define FLAPTICKS 5
+#endif
+
 static void wait_answer(int k, const char *q, char *answer, int max)
 {
     char line[200], typed[80], waiting[60];
-    int n = 0, saying = 0, c, p, show = 1;
+    int n = 0, saying = 0, c, p, show = 1, idle = 0;
 
     sprintf(waiting, "Waiting for %s...", pname[k]);
     for (;;) {
@@ -960,8 +1067,13 @@ static void wait_answer(int k, const char *q, char *answer, int max)
                 }
             }
         c = key_get();
-        if (c < 0)
+        if (c < 0) {
+            if (++idle >= FLAPTICKS && shown && !helping && wind) {
+                flap();
+                idle = 0;
+            }
             continue;
+        }
         show = 1;
         if (helping) {
             help_close();
@@ -1114,7 +1226,7 @@ static int fly(double x0, double y0, double vx, double vy, int mirv,
 {
     double wa = wind * 0.012 * SCALE;
     double t = 0.0, x, y;
-    int col, row, pc = -1, pr = -1, vc = -1, vr = -1, k, res = 0;
+    int col, row, pc = -1, pr = -1, vc = -1, vr = -1, k, res = 0, step = 0;
 
     for (;;) {
         t += DT;
@@ -1142,6 +1254,8 @@ static int fly(double x0, double y0, double vx, double vy, int mirv,
             pc = col;
             pr = row;
             a_span(col, row, row + 1, 1, 3);
+            if (step++ % 4 == 0)
+                a_sound('W', row);
             if (row / VSTEP < VROWS)
                 vtrail[row / VSTEP][col / 2] = 1;
             if (ntrail < MAXTRAIL) {
@@ -1182,7 +1296,7 @@ static int fly(double x0, double y0, double vx, double vy, int mirv,
     return res;
 }
 
-static void disc(double ex, double ey, double rad, int set)
+static void disc(double ex, double ey, double rad, int set, int kind)
 {
     int c;
     double dx, half;
@@ -1192,9 +1306,45 @@ static void disc(double ex, double ey, double rad, int set)
         if (dx * dx > rad * rad)
             continue;
         half = sqrt(rad * rad - dx * dx);
-        a_span(c, (int) (ey - half), (int) (ey + half), set, 4);
+        a_span(c, (int) (ey - half), (int) (ey + half), set, kind);
     }
     gfx_flush();
+}
+
+#define NBITS   10
+#define NFRAMES 8
+
+/* bits thrown up by a blast, seen only against the sky */
+static void debris(double ex, double ey)
+{
+    double x[NBITS], y[NBITS], vx[NBITS], vy[NBITS];
+    int ac[NBITS], ar[NBITS], i, f;
+
+    for (i = 0; i < NBITS; i++) {
+        x[i] = ex;
+        y[i] = ey + 2.0;
+        vx[i] = (i - (NBITS - 1) / 2.0) * 1.6 + (rnd(5) - 2);
+        vy[i] = 8.0 + rnd(9);
+        ac[i] = -1;
+    }
+    for (f = 0; f <= NFRAMES; f++) {
+        for (i = 0; i < NBITS; i++) {
+            if (ac[i] >= 0)
+                a_span(ac[i], ar[i], ar[i] + 2, 0, 0);
+            ac[i] = -1;
+            x[i] += vx[i];
+            y[i] += vy[i];
+            vy[i] -= 2.5;
+            if (f < NFRAMES && x[i] >= 0.0 && x[i] < 2.0 * W
+                && y[i] < HMAX - 2 && y[i] > h[(int) x[i] / 2] + 2) {
+                ac[i] = (int) x[i] / 2;
+                ar[i] = (int) y[i];
+                a_span(ac[i], ar[i], ar[i] + 2, 1, i % 3 ? 3 : 1);
+            }
+        }
+        gfx_flush();
+        pause_s(0.05);
+    }
 }
 
 /* blast, kills and crater (or dirt pile); returns a mask of dead tanks */
@@ -1203,9 +1353,15 @@ static int boom(double ex, double ey, double radius, double killr, int dirt)
     int c, r, k, dead = 0, lo, hi, nh;
     double dx, dy, edge;
 
-    disc(ex, ey, radius / 2.0, 1);
-    pause_s(0.15);
-    disc(ex, ey, radius, 1);
+    if (!dirt)
+        a_sound('B', 0);
+    disc(ex, ey, radius / 2.0, 1, 4);
+    pause_s(0.1);
+    disc(ex, ey, radius, 1, 0);         /* flash: white, orange, yellow */
+    pause_s(0.08);
+    disc(ex, ey, radius, 1, 1);
+    pause_s(0.08);
+    disc(ex, ey, radius, 1, 4);
     for (r = 0; r < VROWS && !gfx; r++)
         for (c = 0; c < VCOLS; c++) {
             dx = c * 4.0 + 2.0 - ex;
@@ -1216,8 +1372,8 @@ static int boom(double ex, double ey, double radius, double killr, int dirt)
             }
         }
     fflush(stdout);
-    pause_s(0.4);
-    disc(ex, ey, radius, 0);
+    pause_s(0.2);
+    disc(ex, ey, radius, 0, 0);
 
     if (!dirt)
         for (k = 0; k < np; k++) {
@@ -1258,6 +1414,10 @@ static int boom(double ex, double ey, double radius, double killr, int dirt)
             a_ground(tx[k] - HALF - 1, tx[k] + HALF + 1);
         }
     a_tanks();
+    if (!dirt) {
+        debris(ex, ey);
+        a_tanks();
+    }
     render();
     return dead;
 }
@@ -1272,6 +1432,7 @@ static int shoot(int who, int ang, int pw, int wp)
 
     erase_trail();
     a_tanks();
+    a_sound('F', 0);
     res = fly(tx[who] * 2.0 + 1.0, h[tx[who]] + (who == MIDP ? 17.0 : 13.0),
               (who == RIGHTP ? -1.0 : 1.0) * v * cos(a), v * sin(a),
               wp == W_MIRV, &ex, &ey, &evx);
