@@ -15,6 +15,7 @@ the VAX zone's firewall must accept.
     $ ARTYNET cpm,dos      ! three-way: the Apple and DOS
     $ ARTYNET bot          ! by yourself, against a bot (no network)
     $ ARTYNET cpm,bot      ! the Apple and a bot make three
+    $ ARTYNET join         ! wait to be rung by a server elsewhere, as "vax"
 
 On the Apple, first type `B:ARTY`; on DOS (the DOS repo), `ARTY`.  Each presses
 `Y` when rung.
@@ -32,18 +33,31 @@ corrects its power a little after a miss and often just guesses.
 ## Drop-outs
 
 * **A client leaves** (or gives up with `Q`): a bot takes its seat.
-* **The server leaves** and `dos` is playing: `ARTY.EXE` starts its own
-  `ARTYNET.EXE` from the last turn's state and carries on as the server, in the
-  character view.  The old server's seat becomes a bot.  The other players wait
-  and rejoin by themselves.
-* **The server leaves** and there is no DOS player: the others wait to be rung,
-  and answer whoever rings next without asking.  `Esc` leaves.
+* **The server leaves**: a `dos` or `vax` player takes over from the last turn's
+  state and carries on as the server.  The old server's seat becomes a bot, and
+  the other players wait and rejoin by themselves.
+* **The server leaves** and there is nobody to take over: the others wait to be
+  rung, and answer whoever rings next without asking.
 
-Only DOS can take over: there is no client program for the VAX.
+A server that stops without closing its connections counts as gone too: after
+15 seconds without a word, DOS and `join` take over, and the Apple and TI
+answer the successor when it rings.  On VMS `Ctrl+Y` does exactly that, as it
+only suspends the program.  Use `Esc` to leave properly.
+
+## DOS starts, VAX takes over
+
+    DOS:  ARTYNET vax          ! after: VAX  $ ARTYNET join
+
+A game started from DOS has room for one network player, plus bots.
+
+## Keys on the server
+
+`Esc` or `Q` leaves, handing over if it can.  Both work whenever the server is
+waiting for anyone's answer.
 
 ## Talking
 
-`H` or `?` shows the keys and a little history (version 1.3).
+`H` or `?` shows the keys and a little history (version 1.4).
 
 Press `T` at any time on any screen, type, and press Return: everyone sees it
 (Esc drops it).  Under the picture every screen shows the same four lines: news,

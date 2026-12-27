@@ -7,12 +7,13 @@
  * waits under a name, and we CALL it.
  *
  *     ARTYNET [player[,player]] [yourname]
+ *     ARTYNET join [yourname]      wait to be rung by another server
  *
  * A player called "bot" is played here by a poor gunner; with nothing but bots
  * no network is used.  A player who drops out is replaced by a bot.  If one of
- * the players waits as "dos" it is sent the state of the game as it goes, and
- * should this server leave, ARTY.EXE there starts ARTYNET -resume and takes
- * over.
+ * the players waits as "dos" or "vax" it is sent the state of the game as it
+ * goes, and should this server leave it takes over: ARTY.EXE by starting
+ * ARTYNET -resume, ARTYNET join by carrying on as the server itself.
  *
  *     ARTYNET              you against the Apple, waiting as "cpm"
  *     ARTYNET cpm,dos      three-way: who stands left, right and in the middle
@@ -46,6 +47,7 @@
 #if defined(__DOS__)
 #include <i86.h>
 #include <conio.h>
+#include <graph.h>
 #include "sockshim.h"
 #define HOSTSIDE "DOS"
 #define HOSTNICK "dos"
@@ -240,6 +242,74 @@ static void run_of(int bits, int n)
     item(t);
 }
 
+#ifdef __DOS__
+/* The same picture as the DOS ARTY draws: VGA 640x480, each column 4 pixels
+ * wide and each unit of height 2, the outermost columns continued to the edges
+ * of the screen. */
+static const short vga_of[NCOL] = { 0, 1, 6, 10, 12, 11, 14, 13, 15 };
+static const unsigned char vga_pal[7][4] = {        /* number, red, green, blue */
+    { 1, 32, 54, 212 }, { 6, 96, 76, 0 }, { 10, 68, 200, 0 },
+    { 11, 13, 161, 255 }, { 12, 249, 90, 29 }, { 13, 242, 42, 229 },
+    { 14, 222, 207, 20 } };
+
+static void vga_off(void)
+{
+    if (gfx)
+        _setvideomode(_DEFAULTMODE);
+    gfx = 0;
+}
+
+static void vga_on(void)
+{
+    int i;
+
+    if (getenv("ARTY_TEXT") != NULL || !_setvideomode(_VRES16COLOR))
+        return;
+    for (i = 0; i < 7; i++)         /* VGA wants blue, green, red, 0-63 */
+        _remappalette(vga_pal[i][0], (long) (vga_pal[i][3] >> 2) << 16
+                      | (long) (vga_pal[i][2] >> 2) << 8
+                      | (long) (vga_pal[i][1] >> 2));
+    atexit(vga_off);
+    gfx = 1;
+}
+
+static void vga_row(int row, const char *text)
+{
+    char line[81];
+
+    sprintf(line, "%-79.79s", text);
+    _setcolor(0);
+    _rectangle(_GFILLINTERIOR, 0, (short) (row * 16), 639,
+               (short) (row * 16 + 15));
+    _settextposition((short) (row + 1), 1);
+    _settextcolor(15);
+    _outtext((char __far *) line);
+}
+
+static void gfx_flush(void)
+{
+    int col, r, end, c;
+    short x0, x1;
+
+    if (!gfx || dc1 < 0)
+        return;
+    for (col = dc0; col <= dc1; col++) {
+        x0 = (short) (col == 0 ? 0 : 40 + col * 4);
+        x1 = (short) (col == W - 1 ? 639 : 43 + col * 4);
+        for (r = dr0; r <= dr1; r = end + 1) {
+            c = canvas[r][col];
+            for (end = r; end < dr1 && canvas[end + 1][col] == c; end++)
+                ;
+            _setcolor(vga_of[c]);
+            _rectangle(_GFILLINTERIOR, x0, (short) (r * 2), x1,
+                       (short) (end * 2 + 1));
+        }
+    }
+    dc0 = W;
+    dr0 = HMAX + 1;
+    dc1 = dr1 = -1;
+}
+#else
 /* redraw the character cells that cover whatever has changed */
 static void gfx_flush(void)
 {
@@ -307,6 +377,7 @@ static void gfx_flush(void)
     dr0 = HMAX + 1;
     dc1 = dr1 = -1;
 }
+#endif
 
 #ifndef __DOS__
 /* ask the terminal what it is and how big its cells are; reply is read
@@ -358,7 +429,9 @@ static void ask_terminal(char *reply, int max)
 
 static void gfx_probe(void)
 {
-#ifndef __DOS__
+#ifdef __DOS__
+    vga_on();
+#else
     char reply[120], *p;
     int sixel = 0, high = 0, wide = 0;
 
@@ -396,6 +469,7 @@ static void gfx_probe(void)
 static void key_done(void);
 static void send_state(int phase);
 static void report_lost(void);
+static int load_state(const char *file);
 static int rnd(int n);
 
 static void die(const char *why)
@@ -403,7 +477,12 @@ static void die(const char *why)
     int k;
 
     key_done();
-
+#ifdef __DOS__
+    if (gfx) {
+        vga_off();
+        printf("%s\n", why);
+    } else
+#endif
     printf("\033[24;1H\n%s\n", why);
     for (k = 1; k < NPMAX; k++)
         if (peer[k] >= 0)
@@ -746,14 +825,14 @@ static void a_msg_but(int but, int row, const char *text)
 /* the welcome is the first NSHORT lines of the help */
 #define NSHORT  8
 static const char *help_text[] = {
-    "ARTILLERY  version 1.3, December 2026",
+    "ARTILLERY  version 1.4, December 2026",
     "by Chris Pollitt and Claude",
     "",
     "Keys:  T        talk to everyone (Return sends, Esc drops it)",
     "       H or ?   help",
     "       Return   take the value in [brackets]",
-    "       Q        give up: type it when asked for a number, then Return",
-    "       Esc      leave (in ARTY, the client)",
+    "       Q        give up (in ARTY, type it when asked for a number, then Return)",
+    "       Esc      leave",
     "",
     "Artillery duels are among the oldest computer games, around since the 1970s.",
     "Scorched Earth and Worms are later cousins.  This one began as ARTY on a VAX:",
@@ -769,13 +848,37 @@ static const char *help_text[] = {
 static int helping;             /* the help page is up             */
 static int shown;               /* a round's field is on screen    */
 
+static void scr_clear(void)
+{
+#ifdef __DOS__
+    if (gfx) {
+        _clearscreen(_GCLEARSCREEN);
+        return;
+    }
+#endif
+    printf("\033[2J\033[H");
+}
+
+/* one line of a page written from the top of a cleared screen */
+static void scr_line(int row, const char *text)
+{
+#ifdef __DOS__
+    if (gfx) {
+        vga_row(row, text);
+        return;
+    }
+#endif
+    (void) row;
+    printf("%s\n", text);
+}
+
 static void page(int lines)
 {
     int i;
 
-    printf("\033[2J\033[H");
+    scr_clear();
     for (i = 0; i < lines; i++)
-        printf("%s\n", help_text[i]);
+        scr_line(i, help_text[i]);
 }
 
 #define NEWS     0              /* the lines under the picture */
@@ -792,6 +895,12 @@ static void v_line(int n, const char *text)
     if (helping)
         return;
     gfx_flush();
+#ifdef __DOS__
+    if (gfx) {
+        vga_row(20 + n, hline[n]);
+        return;
+    }
+#endif
     printf("\033[%d;1H\033[K%s", 21 + n, hline[n]);
     fflush(stdout);
 }
@@ -836,6 +945,13 @@ static void flap(void)
     int c;
 
     phase++;
+#ifdef __DOS__
+    if (gfx) {
+        flag_draw();
+        gfx_flush();
+        return;
+    }
+#endif
     printf("\0337");
     flag_draw();
     if (gfx)
@@ -934,9 +1050,9 @@ static void victory_show(void)
 {
     int i;
 
-    printf("\033[2J\033[H");
+    scr_clear();
     for (i = 0; i < vlines; i++)
-        printf("%s\n", vpage[i]);
+        scr_line(i, vpage[i]);
     fflush(stdout);
 }
 
@@ -944,7 +1060,7 @@ static void help_open(void)
 {
     helping = 1;
     page(NHELP);
-    printf("\nPress any key to go back.");
+    scr_line(NHELP + 1, "Press any key to go back.");
     fflush(stdout);
 }
 
@@ -955,7 +1071,7 @@ static void help_close(void)
     if (!helping)
         return;
     helping = 0;
-    printf("\033[2J");
+    scr_clear();
     if (vlines)
         victory_show();
     else {
@@ -993,7 +1109,7 @@ static void key_start(void)
 #if !defined(__VMS) && !defined(__DOS__)
     struct termios t;
 
-    if (isatty(0) && tcgetattr(0, &kept) == 0) {
+    if (!raw_keys && isatty(0) && tcgetattr(0, &kept) == 0) {
         t = kept;
         t.c_lflag &= ~(ICANON | ECHO);
         t.c_cc[VMIN] = 1;
@@ -1075,7 +1191,7 @@ static void welcome(void)
     }
     key_done();
     printf("\n");
-    if (c == 'q' || c == 'Q' || c == 3)
+    if (c == 'q' || c == 'Q' || c == 27 || c == 3)
         die("Bye.");
 }
 
@@ -1131,6 +1247,7 @@ static void wait_answer(int k, const char *q, char *answer, int max)
 {
     char line[200], typed[80], waiting[60];
     int n = 0, saying = 0, c, p, show = 1, idle = 0;
+    static time_t beat;                 /* the first wait says so at once */
 
     sprintf(waiting, "Waiting for %s...", pname[k]);
     for (;;) {
@@ -1165,6 +1282,12 @@ static void wait_answer(int k, const char *q, char *answer, int max)
             answer[0] = '\0';
             return;
         }
+        /* "still here": a client that stops hearing this knows we have gone,
+         * even if the connection is still open (a stopped program) */
+        if (time(NULL) - beat >= 3) {
+            beat = time(NULL);
+            a_all("H");
+        }
         c = key_get();
         if (c < 0) {
             if (++idle >= FLAPTICKS && shown && !helping && wind) {
@@ -1190,6 +1313,21 @@ static void wait_answer(int k, const char *q, char *answer, int max)
                 n--;
             else if (c >= ' ' && c < 127 && n < 60)
                 typed[n++] = (char) c;
+        } else if (c == 27) {
+#ifndef __DOS__
+            c = key_get();          /* an arrow key starts like this too */
+            if (c == '[' || c == 'O') {
+                do
+                    c = key_get();
+                while (c >= '0' && c <= ';');
+                continue;
+            }
+#endif
+            strcpy(answer, "!");
+            return;
+        } else if ((c == 'q' || c == 'Q') && n == 0) {
+            strcpy(answer, "!");
+            return;
         } else if (c == 'h' || c == 'H' || c == '?')
             help_open();
         else if ((c == 't' || c == 'T') && n == 0)
@@ -1240,7 +1378,7 @@ static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
                 report_lost();
                 continue;
             }
-            if (successor >= 0) {
+            if (successor >= 0 && !vlines) {
                 send_state(in_round);
                 sprintf(text, "%s leaves.  %s takes over.", pname[HOSTP],
                         pname[successor]);
@@ -1748,6 +1886,323 @@ static int load_state(const char *file)
     return phase;
 }
 
+#ifndef __DOS__
+/* ------------------------------------------------------------- joining */
+
+/* Being a client, as ARTY.EXE is: we draw what the server says and send back
+ * what is typed.  We can be sent the state of the game, and take over. */
+
+#define SILENCE  15             /* seconds without a word from the server */
+
+static char vshown[VROWS][VCOLS];       /* what the text screen shows */
+
+/* the text view, changing only what has changed */
+static void join_draw(int all)
+{
+    int r, x, n = 0;
+    char c;
+
+    if (gfx) {
+        gfx_flush();
+        return;
+    }
+    for (r = VROWS - 1; r >= 0; r--)
+        for (x = 0; x < VCOLS; x++) {
+            c = cell(r, x);
+            if (all || c != vshown[r][x]) {
+                v_goto(r, x);
+                putchar(c);
+                vshown[r][x] = c;
+                n++;
+            }
+        }
+    if (n)
+        fflush(stdout);
+}
+
+/* one line from the server; returns 1 when the game is over */
+static int join_line(char *line, int *asking, char *question)
+{
+    static FILE *save;
+    char *p;
+    int col, y0, y1, set, kind, n, row;
+
+    if (line[0] == 'G') {
+        col = (int) strtol(line + 1, &p, 10);
+        while (*p && col >= 0 && col < W) {
+            h[col] = (int) strtol(p, &p, 10);
+            cv_column(col, h[col]);
+            col++;
+        }
+    } else if (line[0] == 'S') {
+        kind = 0;
+        if (sscanf(line + 1, "%d %d %d %d %d", &col, &y0, &y1, &set, &kind) >= 4
+            && col >= 0 && col < W && y0 >= 0) {
+            cv_span(col, y0, y1, set && kind >= 0 && kind < 6 ? kindcol[kind]
+                                                              : G_SKY);
+            if (y0 / VSTEP < VROWS && y0 < FLAGLOW && (!set || kind == 3))
+                vtrail[y0 / VSTEP][col / 2] = (char) set;
+        }
+    } else if (line[0] == 'M') {
+        n = 0;
+        if (sscanf(line + 1, "%d%n", &row, &n) == 1 && row >= 20 && row < 24) {
+            p = line + 1 + n;
+            if (*p == ' ')
+                p++;
+            v_line(row - 20, p);
+            if (row - 20 == ASKL)
+                *asking = 0;
+        }
+    } else if (line[0] == 'P') {
+        n = 0;
+        if (sscanf(line + 1, "%d%n", &row, &n) == 1 && row >= 0 && row < 19) {
+            p = line + 1 + n;
+            if (*p == ' ')
+                p++;
+            sprintf(vpage[row], "%.79s", p);
+            if (row == 18) {
+                vlines = 19;
+                shown = 0;
+                helping = 0;
+                gfx_flush();
+                victory_show();
+            }
+        }
+    } else if (line[0] == 'Q') {
+        help_close();
+        sprintf(question, "%.66s", line[1] ? line + 2 : "");
+        *asking = 1;
+        putchar('\a');
+    } else if (line[0] == 'Z') {
+        vlines = 0;
+        shown = 1;
+        cv_clear();
+        for (col = 0; col < W; col++)
+            h[col] = 0;
+        for (n = 0; n < NPMAX; n++)
+            alive[n] = 0;
+        memset(vtrail, 0, sizeof vtrail);
+        if (!gfx && !helping) {
+            printf("\033[2J");
+            memset(vshown, ' ', sizeof vshown);
+        }
+    } else if (line[0] == 'N' && line[1] && line[2] == 'B') {
+        putchar('\a');
+    } else if (line[0] == 'W' && line[1]) {
+        if (line[2] == 'S') {
+            if (save != NULL)
+                fclose(save);
+            save = fopen("ARTY.NEW", "w");
+        }
+        if (save != NULL)
+            fprintf(save, "%s\n", line);
+        if (line[2] == 'E' && save != NULL) {
+            fclose(save);
+            save = NULL;
+            rename("ARTY.NEW", "ARTY.SAV");
+            load_state("ARTY.SAV");     /* tanks and wind for the screen */
+        }
+    } else if (line[0] == 'X')
+        return 1;
+    return 0;
+}
+
+/* A line from the server without waiting for the rest of it, or a server that
+ * stops half way through one would keep us here for good.  1 a line, 0 not yet,
+ * -1 closed. */
+static int join_read(int s, char *buf, int max)
+{
+    static char part[200];
+    static int n;
+    char c;
+
+    while (sock_ready(s)) {
+        if (recv(s, &c, 1, 0) != 1) {
+            n = 0;
+            return -1;
+        }
+        if (c == '\n') {
+            part[n] = '\0';
+            sprintf(buf, "%.*s", max - 1, part);
+            n = 0;
+            return 1;
+        }
+        if (c != '\r' && n < (int) sizeof part - 1)
+            part[n++] = c;
+    }
+    return 0;
+}
+
+/* wait to be rung and play; returns only to take over as the server */
+static void join_game(const char *host, const char *me)
+{
+    char line[200], id[16], who[64], question[80], typed[80], text[200];
+    int n, c, asking, saying, show, ringing = 0, again = 0, over, dirty, count;
+    int beats, got, saved = 0;
+    time_t heard;
+
+    remove("ARTY.SAV");
+    key_start();
+    gfx_probe();
+    ctl = net_open(host);
+    sprintf(line, "HELLO %.12s", me);
+    net_line(ctl, line);
+    if (!net_read(ctl, line, sizeof line) || strncmp(line, "OK ", 3) != 0)
+        die("talkd would not take our name.");
+    printf("\033[2J\033[H");
+    for (n = 0; n < NSHORT; n++)
+        printf("%s\n", help_text[n]);
+    printf("\nWaiting to be rung.  On the other machine:  ARTYNET %s\n"
+           "(Esc quits)\n", me);
+    fflush(stdout);
+
+    for (;;) {                          /* wait for a ring */
+        c = key_get();
+        if (c == 27 || c == 3 || c == 4)
+            die("Bye.");
+        if (ringing && (c == 'y' || c == 'Y' || c == 'n' || c == 'N')) {
+            sprintf(line, "%s %s",
+                    c == 'y' || c == 'Y' ? "ACCEPT" : "DECLINE", id);
+            net_line(ctl, line);
+            ringing = 0;
+        }
+        if (!sock_ready(ctl))
+            continue;
+        if (!net_read(ctl, line, sizeof line))
+            die("talkd hung up.");
+        if (sscanf(line, "RING %15s %63s", id, who) == 2) {
+            if (again) {
+                sprintf(line, "ACCEPT %s", id);
+                net_line(ctl, line);
+            } else {
+                printf("\a\n%s challenges you.  Fight? (Y/N)\n", who);
+                fflush(stdout);
+                ringing = 1;
+            }
+            continue;
+        }
+        if (strncmp(line, "CONNECT ", 8) != 0
+            || sscanf(line + 8, "%*s %70s", text) != 1)
+            continue;
+        peer[1] = net_open(host);
+        sprintf(line, "ATTACH %.70s", text);
+        net_line(peer[1], line);
+
+        asking = saying = over = beats = 0;
+        n = 0;
+        show = dirty = 1;
+        heard = time(NULL);
+        shown = 1;
+        printf("\033[2J");
+        memset(vshown, ' ', sizeof vshown);
+        memset(hline, 0, sizeof hline);
+
+        while (!over) {                 /* play */
+            for (count = 0; count < 60
+                     && (got = join_read(peer[1], line, sizeof line)) != 0;
+                 count++) {
+                if (got < 0)
+                    goto gone;
+                heard = time(NULL);
+                if (line[0] == 'H') {
+                    beats = 1;
+                    continue;
+                }
+                if (line[0] == 'Q') {
+                    n = 0;
+                    saying = 0;
+                }
+                if (line[0] == 'Q' || (line[0] == 'M' && asking))
+                    show = 1;
+                if (line[0] == 'W' && line[1] && line[2] == 'E')
+                    saved = 1;
+                if (join_line(line, &asking, question)) {
+                    over = 1;
+                    break;
+                }
+                dirty = 1;
+            }
+            if (over)
+                break;
+            if (beats && time(NULL) - heard > SILENCE)
+                goto gone;              /* stopped without hanging up */
+            if (dirty && !helping && !vlines) {
+                join_draw(0);
+                dirty = 0;
+                show = 1;
+            }
+            if (show && (asking || saying) && !helping) {
+                typed[n] = '\0';
+                sprintf(text, "%s%s", saying ? "Say: " : question, typed);
+                v_line(ASKL, text);
+            }
+            show = 0;
+            c = key_get();
+            if (c < 0)
+                continue;
+            show = 1;
+            if (helping) {
+                help_close();
+                memset(vshown, 0, sizeof vshown);
+                dirty = 1;
+            } else if (c == 3 || c == 4) {
+                die("Bye.");
+            } else if (saying) {
+                if (c == '\r' || c == '\n') {
+                    typed[n] = '\0';
+                    if (n) {
+                        sprintf(text, "T %s", typed);
+                        net_line(peer[1], text);
+                    }
+                    saying = n = 0;
+                    v_line(ASKL, "");
+                } else if (c == 27) {
+                    saying = n = 0;
+                    v_line(ASKL, "");
+                } else if ((c == 8 || c == 127) && n > 0)
+                    n--;
+                else if (c >= ' ' && c < 127 && n < 60)
+                    typed[n++] = (char) c;
+            } else if (c == 27) {
+                die("Bye.");
+            } else if (c == 'h' || c == 'H' || c == '?') {
+                help_open();
+            } else if ((c == 't' || c == 'T') && (!asking || n == 0)) {
+                saying = 1;
+                n = 0;
+            } else if (!asking) {
+                continue;
+            } else if (c == '\r' || c == '\n') {
+                typed[n] = '\0';
+                net_line(peer[1], typed);
+                asking = n = 0;
+                v_line(ASKL, "");
+            } else if ((c == 8 || c == 127) && n > 0)
+                n--;
+            else if (c >= ' ' && c < 127 && n < 10)
+                typed[n++] = (char) c;
+        }
+        v_line(ASKL, "Game over.  Press a key.");
+        while (key_get() < 0)
+            ;
+        die("Good game.");
+
+gone:
+        close(peer[1]);
+        peer[1] = -1;
+        if (saved) {
+            close(ctl);
+            ctl = -1;
+            return;
+        }
+        again = 1;                      /* nothing to go on: wait again */
+        printf("\033[2J\033[HThe server has gone.  Waiting for a new one..."
+               "  (Esc quits)\n");
+        fflush(stdout);
+    }
+}
+#endif
+
 /* ---------------------------------------------------------------- game */
 
 static char result[80];         /* how the last shot went */
@@ -1909,6 +2364,8 @@ static void nickname(const char *them, char *out)
         strcpy(out, "DOS");
     else if (strcmp(who, "ti") == 0)
         strcpy(out, "TI");
+    else if (strcmp(who, "vax") == 0)
+        strcpy(out, "VAX");
     else if (strcmp(who, "bot") == 0)
         strcpy(out, "BOT");
     else
@@ -1928,6 +2385,14 @@ int main(int argc, char **argv)
                               : (unsigned) time(NULL));
 #if !defined(__VMS) && !defined(__DOS__)
     signal(SIGPIPE, SIG_IGN);
+#endif
+#ifndef __DOS__
+    if (strcmp(list, "join") == 0 || strcmp(list, "JOIN") == 0) {
+        join_game(host ? host : "cpbee", me);
+        resuming = 1;               /* the server went: we are it now */
+        list = "-resume";
+        argc = 2;
+    }
 #endif
     if (strcmp(list, "-resume") == 0 || strcmp(list, "-RESUME") == 0) {
         resuming = 1;
@@ -1967,9 +2432,11 @@ int main(int argc, char **argv)
     if (remote)
         net_call(host ? host : "cpbee", me);
     for (k = 1; k < np; k++)        /* DOS can run a server: keep it informed */
-        if (!isbot[k] && strcmp(pname[k], "DOS") == 0)
+        if (!isbot[k] && (strcmp(pname[k], "DOS") == 0
+                          || strcmp(pname[k], "VAX") == 0))
             successor = k;
-    gfx_probe();
+    if (!gfx)                       /* else we have asked already */
+        gfx_probe();
     key_start();
     cv_clear();
 
@@ -1992,7 +2459,7 @@ int main(int argc, char **argv)
                 best = k;
         resuming = 0;
         while (score[best] < WINS) {
-            printf("\033[2J");
+            scr_clear();
             a_all("Z");
             shown = 0;
             vlines = 0;
