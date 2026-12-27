@@ -8,9 +8,16 @@
  *
  *     ARTYNET [player[,player]] [yourname]
  *
+ * A player called "bot" is played here by a poor gunner; with nothing but bots
+ * no network is used.  A player who drops out is replaced by a bot.  If one of
+ * the players waits as "dos" it is sent the state of the game as it goes, and
+ * should this server leave, ARTY.EXE there starts ARTYNET -resume and takes
+ * over.
+ *
  *     ARTYNET              you against the Apple, waiting as "cpm"
- *     ARTYNET cpm,dos      three-way: the first named takes the right hand
- *                          side, the second the middle (angles 1-179 there)
+ *     ARTYNET cpm,dos      three-way: who stands left, right and in the middle
+ *                          is drawn afresh each round; the middle one (angles
+ *                          1-179) fires first
  *
  * Written for DEC C on OpenVMS VAX V7.3 with TCPware (C89); also builds with
  * gcc for testing elsewhere, and with Open Watcom for DOS in DOSBox-X (see the
@@ -35,6 +42,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <time.h>
+#include <signal.h>
 #if defined(__DOS__)
 #include <i86.h>
 #include <conio.h>
@@ -94,8 +102,17 @@
 
 static int np = 2;              /* players in this game            */
 static char pname[NPMAX][16] = { HOSTSIDE, "CPM", "" };
-static const int kinds[NPMAX] = { 1, 2, 5 };    /* for colour screens */
-static const char *seat[NPMAX] = { "left", "right", "middle" };
+static int kinds[NPMAX] = { 1, 2, 5 };          /* for colour screens */
+#define SLEFT   0               /* where a player stands this round */
+#define SRIGHT  1
+#define SMID    2
+static const char *seatname[3] = { "left", "right", "middle" };
+static int pos[NPMAX] = { SLEFT, SRIGHT, SMID };
+static int isbot[NPMAX];        /* played here                      */
+static int botang[NPMAX], botpow[NPMAX];
+static char them[NPMAX][48];    /* the names the others wait under  */
+static int lost_bits;           /* players gone and not yet told of */
+static int resuming;            /* taking over from another server  */
 static const char *wname[NW] = { "Baby shell", "Big shell", "MIRV", "Dirt bomb" };
 static const int wprice[NW] = { 0, 300, 500, 150 };
 #define HALF    5               /* a tank is 2*HALF+1 columns wide */
@@ -117,6 +134,8 @@ static int last_impact, last_off;
 static int trail[MAXTRAIL][2], ntrail;
 
 static int ctl = -1, peer[NPMAX] = { -1, -1, -1 };
+static int successor = -1;      /* who takes over if we go          */
+static int cur_who, cur_round, in_round;
 
 /* ---------------------------------------------------------- the picture */
 
@@ -137,7 +156,11 @@ static const unsigned char kindcol[6] = { 8, 4, 5, 6, 6, 7 };
 
 static int gfx;                         /* drawing with Sixel?             */
 static int cw, ch, sx, sy;              /* cell size; pixels per unit      */
+#ifdef __DOS__
+static unsigned char __far canvas[HMAX + 1][W];
+#else
 static unsigned char canvas[HMAX + 1][W];
+#endif
 static int dc0 = W, dc1 = -1, dr0 = HMAX + 1, dr1 = -1;    /* to redraw */
 static int linelen;
 
@@ -371,6 +394,9 @@ static void gfx_probe(void)
 }
 
 static void key_done(void);
+static void send_state(int phase);
+static void report_lost(void);
+static int rnd(int n);
 
 static void die(const char *why)
 {
@@ -411,17 +437,40 @@ static void pause_s(double s)
 
 /* ------------------------------------------------------------- network */
 
+/* player k has gone: a bot has the seat from now on */
+static void lost(int k)
+{
+    if (peer[k] < 0)
+        return;
+    close(peer[k]);
+    peer[k] = -1;
+    isbot[k] = 1;
+    botang[k] = 35 + rnd(30);
+    botpow[k] = 40 + rnd(30);
+    lost_bits |= 1 << k;
+    if (successor == k)
+        successor = -1;
+}
+
 static void net_line(int s, const char *text)
 {
     char buf[160];
     int n, off = 0, k;
 
+    if (s < 0)
+        return;
     sprintf(buf, "%.150s\n", text);
     n = (int) strlen(buf);
     while (off < n) {
         k = send(s, buf + off, n - off, 0);
-        if (k <= 0)
+        if (k <= 0) {
+            for (k = 1; k < NPMAX; k++)
+                if (peer[k] == s) {
+                    lost(k);
+                    return;
+                }
             die("The connection was lost.");
+        }
         off += k;
     }
 }
@@ -467,7 +516,7 @@ static int net_open(const char *host)
 }
 
 /* register with talkd, call each player and open their data connections */
-static void net_call(const char *host, char them[NPMAX][48], const char *me)
+static void net_call(const char *host, const char *me)
 {
     char line[200], token[80];
     int k, waiting;
@@ -477,15 +526,31 @@ static void net_call(const char *host, char them[NPMAX][48], const char *me)
     net_line(ctl, line);
     if (!net_read(ctl, line, sizeof line) || strncmp(line, "OK ", 3) != 0)
         die("talkd would not take our name.");
+    waiting = 0;
     for (k = 1; k < np; k++) {
+        if (isbot[k])
+            continue;
         sprintf(line, "CALL c%d %.40s", k, them[k]);
         net_line(ctl, line);
         printf("ARTYNET server: challenging %s.  Answer Y there...\n", them[k]);
+        waiting++;
     }
-    for (waiting = np - 1; waiting > 0;) {
+    while (waiting > 0) {
         fflush(stdout);
         if (!net_read(ctl, line, sizeof line))
             die("talkd hung up.");
+        if (strncmp(line, "GONE c", 6) == 0 && resuming) {
+            k = atoi(line + 6);         /* did not come back: a bot then */
+            if (k >= 1 && k < np && peer[k] < 0 && !isbot[k]) {
+                isbot[k] = 1;
+                botang[k] = 35 + rnd(30);
+                botpow[k] = 40 + rnd(30);
+                if (strlen(pname[k]) < 12)
+                    strcat(pname[k], "-bot");
+                waiting--;
+            }
+            continue;
+        }
         if (strncmp(line, "GONE ", 5) == 0 || strncmp(line, "ERR ", 4) == 0) {
             printf("%s\n", line);
             die("No game.  Is ARTY waiting at the other end?");
@@ -493,7 +558,7 @@ static void net_call(const char *host, char them[NPMAX][48], const char *me)
         if (strncmp(line, "CONNECT c", 9) != 0)
             continue;
         k = atoi(line + 9);
-        if (k < 1 || k >= np || peer[k] >= 0 || strlen(line) < 12)
+        if (k < 1 || k >= np || peer[k] >= 0 || isbot[k] || strlen(line) < 12)
             continue;
         sprintf(token, "%.70s", line + 11);
         peer[k] = net_open(host);
@@ -562,7 +627,7 @@ static void a_ground(int from, int to)
 
 static void a_tank(int k)
 {
-    int dx, face = k == HOSTP ? 1 : -1;
+    int dx, face = pos[k] == SLEFT ? 1 : -1;
 
     if (!alive[k])
         return;
@@ -571,7 +636,7 @@ static void a_tank(int k)
         if (shield[k])
             a_span(tx[k] + dx, h[tx[k]] + 17, h[tx[k]] + 18, 1, kinds[k]);
     }
-    if (k == MIDP)                      /* fires both ways: barrel up */
+    if (pos[k] == SMID)                 /* fires both ways: barrel up */
         a_span(tx[k], h[tx[k]] + 11, h[tx[k]] + 15, 1, kinds[k]);
     else
         for (dx = 1; dx <= 5; dx++)     /* the barrel */
@@ -681,7 +746,7 @@ static void a_msg_but(int but, int row, const char *text)
 /* the welcome is the first NSHORT lines of the help */
 #define NSHORT  8
 static const char *help_text[] = {
-    "ARTILLERY  version 1.2, December 2026",
+    "ARTILLERY  version 1.3, December 2026",
     "by Chris Pollitt and Claude",
     "",
     "Keys:  T        talk to everyone (Return sends, Esc drops it)",
@@ -697,7 +762,7 @@ static const char *help_text[] = {
     "",
     "Pick a weapon, angle and power.  Wind pushes the shell and blasts dig craters.",
     "Shop between rounds.  Last tank standing wins the round, first to 3 the match.",
-    "The middle tank fires right under 90 degrees, left over 90.",
+    "The middle tank fires first: right under 90 degrees, left over 90.",
 };
 #define NHELP   ((int) (sizeof help_text / sizeof help_text[0]))
 
@@ -835,7 +900,8 @@ static void send_status(void)
     scores(sc);
     for (k = 0; k < np; k++) {
         sprintf(status, "%s  (first to %d)  (you: %s, %s)  Wind %-9s %+d", sc,
-                WINS, seat[k], k == HOSTP ? "server" : "client", arrows, wind);
+                WINS, seatname[pos[k]], k == HOSTP ? "server" : "client",
+                arrows, wind);
         if (k == HOSTP)
             v_line(SCORE, status);
         else
@@ -998,7 +1064,7 @@ static void welcome(void)
     key_start();
     for (;;) {
         page(lines);
-        printf("\nPress a key to challenge the other players%s.",
+        printf("\nPress a key to start%s.",
                lines == NSHORT ? ", or H for more" : "");
         fflush(stdout);
         while ((c = key_get()) < 0)
@@ -1080,10 +1146,10 @@ static void wait_answer(int k, const char *q, char *answer, int max)
             show = 0;
         }
         for (p = 1; p < np; p++)
-            while (sock_ready(peer[p])) {
+            while (peer[p] >= 0 && sock_ready(peer[p])) {
                 if (!net_read(peer[p], line, sizeof line)) {
-                    sprintf(line, "%s hung up.", pname[p]);
-                    die(line);
+                    lost(p);
+                    break;
                 }
                 if (strncmp(line, "T ", 2) == 0) {
                     chat(p, line + 2);
@@ -1094,6 +1160,11 @@ static void wait_answer(int k, const char *q, char *answer, int max)
                     return;
                 }
             }
+        report_lost();
+        if (isbot[k]) {
+            answer[0] = '\0';
+            return;
+        }
         c = key_get();
         if (c < 0) {
             if (++idle >= FLAPTICKS && shown && !helping && wind) {
@@ -1125,7 +1196,7 @@ static void wait_answer(int k, const char *q, char *answer, int max)
             saying = 1;
         else if (c == 3 || c == 4 || c == 25) {
             if (k == HOSTP || c != 4) {
-                strcpy(answer, "q");
+                strcpy(answer, "!");    /* we are leaving */
                 return;
             }
         } else if (k != HOSTP)
@@ -1148,6 +1219,10 @@ static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
     int v;
 
     for (;;) {
+        if (isbot[k]) {
+            *out = def;
+            return;
+        }
         sprintf(q, "%s (%d-%d) [%d]: ", prompt, lo, hi, def);
         sprintf(text, "Waiting for %s...", pname[k]);
         a_msg_but(k, 20 + ASKL, text);
@@ -1156,11 +1231,26 @@ static void ask(int k, const char *prompt, int def, int lo, int hi, int *out)
             net_line(peer[k], cmd);
         }
         wait_answer(k, q, buf, (int) sizeof buf);
-        if (toupper((unsigned char) buf[0]) == 'Q') {
-            sprintf(text, "%s gave up.", pname[k]);
+        if (isbot[k])
+            continue;
+        if (buf[0] == '!' || toupper((unsigned char) buf[0]) == 'Q') {
+            if (k != HOSTP && buf[0] != '!') {           /* a bot plays on for them */
+                net_line(peer[k], "X");
+                lost(k);
+                report_lost();
+                continue;
+            }
+            if (successor >= 0) {
+                send_state(in_round);
+                sprintf(text, "%s leaves.  %s takes over.", pname[HOSTP],
+                        pname[successor]);
+                a_msg_but(0, 20 + NEWS, text);
+                die("Handed over.  Bye.");
+            }
+            sprintf(text, "%s gave up.", pname[HOSTP]);
             a_msg_but(0, 20 + NEWS, text);
             a_all("X");
-            die(k == HOSTP ? "Bye." : text);
+            die("Bye.");
         }
         if (buf[0] == '\0') {
             *out = def;
@@ -1182,6 +1272,14 @@ static void shop(int k)
     sprintf(wait, "%s is shopping...", pname[k]);
 
     for (;;) {
+        if (isbot[k]) {
+            c = 1 + rnd(3);
+            if (rnd(3) == 0 && cash[k] >= wprice[c]) {
+                cash[k] -= wprice[c];
+                inv[k][c]++;
+            }
+            return;
+        }
         sprintf(list, "SHOP $%d  1)Big $%d(%d) 2)MIRV $%d(%d) 3)Dirt $%d(%d) "
                 "4)Shield $%d(%s)", cash[k], wprice[W_BIG], inv[k][W_BIG],
                 wprice[W_MIRV], inv[k][W_MIRV], wprice[W_DIRT],
@@ -1223,10 +1321,27 @@ static void new_round(void)
             v = 90;
         h[x] = v;
     }
-    tx[HOSTP] = 11 + rnd(18);
-    tx[RIGHTP] = W - 12 - rnd(18);
-    if (np > MIDP)
-        tx[MIDP] = 62 + rnd(17);
+    /* draw lots for where each one stands, then where exactly */
+    for (k = 0; k < np; k++)
+        pos[k] = k;
+    for (k = np - 1; k > 0; k--) {
+        x = rnd(k + 1);
+        v = pos[k];
+        pos[k] = pos[x];
+        pos[x] = v;
+    }
+    for (k = 0; k < np; k++) {
+        if (pos[k] == SLEFT)
+            tx[k] = 8 + rnd(33);
+        else if (pos[k] == SRIGHT)
+            tx[k] = W - 41 + rnd(33);
+        else
+            tx[k] = 57 + rnd(27);
+        botang[k] = 35 + rnd(30);
+        botpow[k] = 40 + rnd(30);
+        if (lastang[k] > 89)
+            lastang[k] = 45;
+    }
     for (k = 0; k < np; k++) {
         for (x = tx[k] - HALF - 1; x <= tx[k] + HALF + 1; x++)
             h[x] = h[tx[k]];
@@ -1461,8 +1576,8 @@ static int shoot(int who, int ang, int pw, int wp)
     erase_trail();
     a_tanks();
     a_sound('F', 0);
-    res = fly(tx[who] * 2.0 + 1.0, h[tx[who]] + (who == MIDP ? 17.0 : 13.0),
-              (who == RIGHTP ? -1.0 : 1.0) * v * cos(a), v * sin(a),
+    res = fly(tx[who] * 2.0 + 1.0, h[tx[who]] + (pos[who] == SMID ? 17.0 : 13.0),
+              (pos[who] == SRIGHT ? -1.0 : 1.0) * v * cos(a), v * sin(a),
               wp == W_MIRV, &ex, &ey, &evx);
     if (res == 2) {
         for (k = 0; k < 3; k++) {
@@ -1484,6 +1599,155 @@ static int shoot(int who, int ang, int pw, int wp)
     return dead;
 }
 
+/* ---------------------------------------------------- bots and handover */
+
+/* A bot's shot: often a guess, otherwise near its last one.  Sets the angle
+ * and power and returns the weapon, 1 to NW. */
+static int bot_aim(int k)
+{
+    int ang, pw, wp = 1, i, t;
+
+    if (rnd(5) == 0) {
+        ang = 20 + rnd(65);
+        pw = 25 + rnd(70);
+    } else {
+        ang = botang[k] + rnd(13) - 6;
+        pw = botpow[k] + rnd(11) - 5;
+    }
+    if (ang < 1)
+        ang = 1;
+    if (ang > 89)
+        ang = 89;
+    if (pw < 1)
+        pw = 1;
+    if (pw > 100)
+        pw = 100;
+    if (pos[k] == SMID) {       /* pick someone, and face them */
+        t = (k + 1 + rnd(np - 1)) % np;
+        if (!alive[t])
+            t = (6 - k - t) % np;
+        if (tx[t] < tx[k])
+            ang = 180 - ang;
+    }
+    for (i = 1; i < NW; i++)
+        if (inv[k][i] > 0 && rnd(2) == 0)
+            wp = i + 1;
+    lastang[k] = ang;
+    lastpow[k] = pw;
+    return wp;
+}
+
+/* what the one who would take over needs to know */
+static void send_state(int phase)
+{
+    char line[160];
+    int k, c, n, s;
+
+    if (successor < 0 || peer[successor] < 0)
+        return;
+    s = peer[successor];
+    sprintf(line, "W S %d %d %d %d %d %d", np, successor, cur_round, phase,
+            cur_who, wind);
+    net_line(s, line);
+    for (k = 0; k < np; k++) {
+        sprintf(line, "W P %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d "
+                "%d %.12s %.40s", k, kinds[k], pos[k], tx[k], alive[k],
+                shield[k], cash[k], inv[k][1], inv[k][2], inv[k][3], score[k],
+                shots[k], hits[k], own[k], longest[k], lastang[k], lastpow[k],
+                isbot[k], pname[k], k && them[k][0] ? them[k] : "-");
+        net_line(s, line);
+    }
+    for (c = 0; c < W && phase; ) {
+        n = sprintf(line, "W G %d", c);
+        for (k = 0; k < 20 && c < W; k++, c++)
+            n += sprintf(line + n, " %d", h[c]);
+        net_line(s, line);
+    }
+    net_line(s, "W E");
+}
+
+/* tell everyone about those who have just gone */
+static void report_lost(void)
+{
+    char text[80];
+    int k;
+
+    for (k = 1; k < np; k++)
+        if (lost_bits & (1 << k)) {
+            lost_bits &= ~(1 << k);
+            sprintf(text, "%.12s has left.  A bot takes over.", pname[k]);
+            if (strlen(pname[k]) < 12)
+                strcat(pname[k], "-bot");
+            both(CHAT, text);
+            send_status();
+        }
+}
+
+/* Read the state the last server sent.  Player numbers are changed so that
+ * the one it was sent to (us) is number 0 and the old server is a bot.
+ * Returns the phase: 0 between rounds, 1 in one. */
+static int load_state(const char *file)
+{
+    FILE *f = fopen(file, "r");
+    char line[200], name[16], addr[48];
+    int me = -1, phase = 0, who = 0, k, j, c, v, n, used;
+    int f_[17], map[NPMAX];
+
+    if (f == NULL)
+        die("There is no saved game to take over.");
+    while (fgets(line, sizeof line, f) != NULL) {
+        if (line[0] != 'W')
+            continue;
+        if (line[2] == 'S') {
+            if (sscanf(line + 3, "%d %d %d %d %d %d", &np, &me, &cur_round,
+                       &phase, &who, &wind) != 6
+                || np < 2 || np > NPMAX || me < 1 || me >= np)
+                die("The saved game is damaged.");
+            for (k = 0, j = 1; k < np; k++)
+                map[k] = k == me ? 0 : j++;
+            cur_who = map[who];
+        } else if (line[2] == 'P' && me >= 0) {
+            if (sscanf(line + 3, "%d%n", &k, &used) != 1 || k < 0 || k >= np)
+                continue;
+            n = 3 + used;
+            for (j = 0; j < 17; j++) {
+                if (sscanf(line + n, "%d%n", &f_[j], &used) != 1)
+                    die("The saved game is damaged.");
+                n += used;
+            }
+            if (sscanf(line + n, "%15s %47s", name, addr) != 2)
+                die("The saved game is damaged.");
+            j = map[k];
+            kinds[j] = f_[0]; pos[j] = f_[1]; tx[j] = f_[2]; alive[j] = f_[3];
+            shield[j] = f_[4]; cash[j] = f_[5];
+            inv[j][1] = f_[6]; inv[j][2] = f_[7]; inv[j][3] = f_[8];
+            score[j] = f_[9]; shots[j] = f_[10]; hits[j] = f_[11];
+            own[j] = f_[12]; longest[j] = f_[13];
+            lastang[j] = f_[14]; lastpow[j] = f_[15]; isbot[j] = f_[16];
+            botang[j] = 35 + rnd(30);
+            botpow[j] = 40 + rnd(30);
+            strcpy(pname[j], name);
+            strcpy(them[j], strcmp(addr, "-") ? addr : "");
+            if (k == 0) {               /* the server that left */
+                isbot[j] = 1;
+                if (strlen(pname[j]) < 12)
+                    strcat(pname[j], "-bot");
+            }
+        } else if (line[2] == 'G') {
+            if (sscanf(line + 3, "%d%n", &c, &used) != 1)
+                continue;
+            for (n = 3 + used; sscanf(line + n, "%d%n", &v, &used) == 1;
+                 n += used, c++)
+                if (c >= 0 && c < W)
+                    h[c] = v;
+        }
+    }
+    fclose(f);
+    if (me < 0)
+        die("The saved game is empty.");
+    return phase;
+}
+
 /* ---------------------------------------------------------------- game */
 
 static char result[80];         /* how the last shot went */
@@ -1496,27 +1760,37 @@ static void turn(int who)
     sprintf(text, "%s%s%s to fire.", result, result[0] ? "  " : "", pname[who]);
     both(NEWS, text);
     result[0] = '\0';
+    cur_who = who;
+    report_lost();
+    send_state(1);
     sprintf(stock, "$%d Shield:%s Big:%d MIRV:%d Dirt:%d  Weapon", cash[who],
             shield[who] ? "yes" : "no", inv[who][W_BIG], inv[who][W_MIRV],
             inv[who][W_DIRT]);
-    for (;;) {
+    while (!isbot[who]) {
         ask(who, stock, 1, 1, NW, &wp);
         if (wp == 1 || inv[who][wp - 1] > 0)
             break;
     }
+    if (!isbot[who]) {
+        if (pos[who] == SMID)
+            ask(who, "Angle, over 90 = left", lastang[who], 1, 179,
+                &lastang[who]);
+        else
+            ask(who, "Angle", lastang[who], 1, 89, &lastang[who]);
+        ask(who, "Power", lastpow[who], 1, 100, &lastpow[who]);
+    }
+    if (isbot[who]) {           /* also one who dropped out just now */
+        pause_s(1.0);
+        wp = bot_aim(who);
+    }
     wp--;
     if (wp != W_BABY)
         inv[who][wp]--;
-    if (who == MIDP)
-        ask(who, "Angle, over 90 = left", lastang[who], 1, 179, &lastang[who]);
-    else
-        ask(who, "Angle", lastang[who], 1, 89, &lastang[who]);
-    ask(who, "Power", lastpow[who], 1, 100, &lastpow[who]);
     sprintf(text, "%s fires a %s: angle %d, power %d", pname[who], wname[wp],
             lastang[who], lastpow[who]);
     both(NEWS, text);
     both(ASKL, "");
-    dir = (who == RIGHTP) != (lastang[who] > 90) ? -1 : 1;
+    dir = (pos[who] == SRIGHT) != (lastang[who] > 90) ? -1 : 1;
     memcpy(had, shield, sizeof had);
     dead = shoot(who, lastang[who], lastpow[who], wp);
     shots[who]++;
@@ -1548,6 +1822,14 @@ static void turn(int who)
                     np > 2 ? pname[t] : "");
         sprintf(result, "%.79s", text);
         both(NEWS, text);
+        if (!last_off)          /* what little a bot learns */
+            botpow[who] += d < 0 ? 2 + rnd(7) : -(2 + rnd(7));
+        else
+            botpow[who] -= 8;
+        if (botpow[who] < 15)
+            botpow[who] = 15;
+        if (botpow[who] > 95)
+            botpow[who] = 95;
         pause_s(2.0);
     }
 }
@@ -1627,6 +1909,8 @@ static void nickname(const char *them, char *out)
         strcpy(out, "DOS");
     else if (strcmp(who, "ti") == 0)
         strcpy(out, "TI");
+    else if (strcmp(who, "bot") == 0)
+        strcpy(out, "BOT");
     else
         strcpy(out, who);
 }
@@ -1636,66 +1920,110 @@ int main(int argc, char **argv)
     const char *list = argc > 1 ? argv[1] : "cpm";
     const char *me = argc > 2 ? argv[2] : HOSTNICK;
     const char *host = getenv("TALKD_HOST");
-    char them[NPMAX][48], text[120], *comma;
-    int who, k, i, again, best, round = 0;
+    char text[120], *comma;
+    int who, k, i, again, best, remote = 0, mid = 0;
 
     fast = getenv("ARTY_FAST") != NULL;
     srand(getenv("ARTY_SEED") ? (unsigned) atoi(getenv("ARTY_SEED"))
                               : (unsigned) time(NULL));
-    sprintf(them[RIGHTP], "%.47s", list);
-    them[MIDP][0] = '\0';
-    comma = strchr(them[RIGHTP], ',');
-    if (comma != NULL) {
-        *comma = '\0';
-        sprintf(them[MIDP], "%.47s", comma + 1);
-        np = 3;
+#if !defined(__VMS) && !defined(__DOS__)
+    signal(SIGPIPE, SIG_IGN);
+#endif
+    if (strcmp(list, "-resume") == 0 || strcmp(list, "-RESUME") == 0) {
+        resuming = 1;
+        me = HOSTNICK;
+        mid = load_state(argc > 2 ? argv[2] : "ARTY.SAV");
+        printf("Taking over as the server...\n");
+        fflush(stdout);
+        pause_s(2.0);           /* let the others get back to waiting */
+    } else {
+        sprintf(them[RIGHTP], "%.47s", list);
+        them[MIDP][0] = '\0';
+        comma = strchr(them[RIGHTP], ',');
+        if (comma != NULL) {
+            *comma = '\0';
+            sprintf(them[MIDP], "%.47s", comma + 1);
+            np = 3;
+        }
+        for (k = 1; k < np; k++) {
+            if (!them[k][0])
+                die("Usage: ARTYNET [player[,player]] [yourname]");
+            nickname(them[k], pname[k]);
+            isbot[k] = strcmp(pname[k], "BOT") == 0;
+        }
+        for (k = 1; k < np; k++)        /* tell alike names apart */
+            for (i = 0; i < k; i++)
+                if (strcmp(pname[k], pname[i]) == 0)
+                    strcat(pname[k], "2");
     }
+    for (k = 1; k < np; k++)
+        remote += !isbot[k];
 #ifdef __DOS__
-    if (np > 2)
+    if (remote > 1)
         die("DOS has only two connections: host three-way games on the VAX.");
 #endif
-    for (k = 1; k < np; k++) {
-        if (!them[k][0])
-            die("Usage: ARTYNET [player[,player]] [yourname]");
-        nickname(them[k], pname[k]);
-    }
-    for (k = 1; k < np; k++)        /* tell alike names apart */
-        for (i = 0; i < k; i++)
-            if (strcmp(pname[k], pname[i]) == 0)
-                sprintf(pname[k] + strlen(pname[k]), "%d", k + 1);
-    welcome();
-    net_call(host ? host : "cpbee", them, me);
+    if (!resuming)
+        welcome();
+    if (remote)
+        net_call(host ? host : "cpbee", me);
+    for (k = 1; k < np; k++)        /* DOS can run a server: keep it informed */
+        if (!isbot[k] && strcmp(pname[k], "DOS") == 0)
+            successor = k;
     gfx_probe();
     key_start();
     cv_clear();
 
     do {
-        for (k = 0; k < np; k++) {
-            score[k] = 0;
-            shots[k] = hits[k] = own[k] = longest[k] = 0;
-            cash[k] = START_CASH;
-            shield[k] = 0;
-            lastang[k] = 45;
-            lastpow[k] = 50;
-            for (i = 0; i < NW; i++)
-                inv[k][i] = 0;
+        if (!resuming) {
+            for (k = 0; k < np; k++) {
+                score[k] = 0;
+                shots[k] = hits[k] = own[k] = longest[k] = 0;
+                cash[k] = START_CASH;
+                shield[k] = 0;
+                lastang[k] = 45;
+                lastpow[k] = 50;
+                for (i = 0; i < NW; i++)
+                    inv[k][i] = 0;
+            }
+            cur_round = 0;
         }
-        for (best = 0; score[best] < WINS;) {
+        for (best = 0, k = 1; k < np; k++)
+            if (score[k] > score[best])
+                best = k;
+        resuming = 0;
+        while (score[best] < WINS) {
             printf("\033[2J");
             a_all("Z");
             shown = 0;
             vlines = 0;
-            v_line(CHAT, hline[CHAT]);
-            a_msg_but(0, 20 + CHAT, hline[CHAT]);
-            for (k = 0; k < np; k++)
-                shop(k);
-            new_round();
-            a_all("Z");
-            a_msg_but(0, 20 + CHAT, hline[CHAT]);
-            result[0] = '\0';
-            hline[NEWS][0] = hline[ASKL][0] = '\0';
-            redraw();
-            who = round++ % np;
+            if (mid) {                  /* carry on with the round in hand */
+                mid = 0;
+                who = cur_who;
+                ntrail = 0;
+                memset(vtrail, 0, sizeof vtrail);
+                result[0] = '\0';
+                sprintf(text, "%s is the server now.", pname[HOSTP]);
+                both(CHAT, text);
+                redraw();
+            } else {
+                v_line(CHAT, hline[CHAT]);
+                a_msg_but(0, 20 + CHAT, hline[CHAT]);
+                send_state(0);          /* the field is not settled yet */
+                for (k = 0; k < np; k++)
+                    shop(k);
+                new_round();
+                a_all("Z");
+                a_msg_but(0, 20 + CHAT, hline[CHAT]);
+                result[0] = '\0';
+                hline[NEWS][0] = hline[ASKL][0] = '\0';
+                redraw();
+                who = cur_round++ % np;
+                if (np > 2)             /* the one in the middle starts */
+                    for (k = 0; k < np; k++)
+                        if (pos[k] == SMID)
+                            who = k;
+            }
+            in_round = 1;
             while (living() > 1) {
                 if (alive[who]) {
                     turn(who);
@@ -1709,6 +2037,7 @@ int main(int argc, char **argv)
                 }
                 who = (who + 1) % np;
             }
+            in_round = 0;
             if (living() == 0) {
                 strcpy(text, "Mutual destruction - round drawn.");
                 for (k = 0; k < np; k++)
@@ -1726,6 +2055,7 @@ int main(int argc, char **argv)
             both(NEWS, text);
             both(ASKL, "");
             send_status();
+            send_state(0);              /* the round just won counts */
             pause_s(3.0);
         }
         sprintf(text, "%s WINS THE MATCH!  ", pname[best]);

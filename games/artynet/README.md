@@ -12,18 +12,38 @@ the VAX zone's firewall must accept.
     $ @BUILD_ARTYNET
     $ ARTYNET              ! challenges the Apple waiting as "cpm"
     $ ARTYNET bob          ! ... or whoever waits as "bob"
-    $ ARTYNET cpm,dos      ! three-way: Apple on the right, DOS in the middle
+    $ ARTYNET cpm,dos      ! three-way: the Apple and DOS
+    $ ARTYNET bot          ! by yourself, against a bot (no network)
+    $ ARTYNET cpm,bot      ! the Apple and a bot make three
 
 On the Apple, first type `B:ARTY`; on DOS (the DOS repo), `ARTY`.  Each presses
 `Y` when rung.
 
-In a three-way game the last tank standing wins the round.  The middle gunner
-fires either way: angles under 90 go right, over 90 go left.  A game hosted
-from DOS is limited to two players.
+Where everyone stands is drawn afresh each round.  In a three-way game the
+middle gunner fires first, either way (angles under 90 go right, over 90 go
+left), and the last tank standing wins the round.  A game started from DOS has
+room for one network player; bots are free.
+
+## Bots
+
+A player named `bot` is played by the server.  It is not a good shot: it
+corrects its power a little after a miss and often just guesses.
+
+## Drop-outs
+
+* **A client leaves** (or gives up with `Q`): a bot takes its seat.
+* **The server leaves** and `dos` is playing: `ARTY.EXE` starts its own
+  `ARTYNET.EXE` from the last turn's state and carries on as the server, in the
+  character view.  The old server's seat becomes a bot.  The other players wait
+  and rejoin by themselves.
+* **The server leaves** and there is no DOS player: the others wait to be rung,
+  and answer whoever rings next without asking.  `Esc` leaves.
+
+Only DOS can take over: there is no client program for the VAX.
 
 ## Talking
 
-`H` or `?` shows the keys and a little history (version 1.2).
+`H` or `?` shows the keys and a little history (version 1.3).
 
 Press `T` at any time on any screen, type, and press Return: everyone sees it
 (Esc drops it).  Under the picture every screen shows the same four lines: news,
