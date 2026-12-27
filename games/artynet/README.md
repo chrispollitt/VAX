@@ -23,7 +23,7 @@ from DOS is limited to two players.
 
 ## Talking
 
-`H` or `?` shows the keys and a little history (version 1.1).
+`H` or `?` shows the keys and a little history (version 1.2).
 
 Press `T` at any time on any screen, type, and press Return: everyone sees it
 (Esc drops it).  Under the picture every screen shows the same four lines: news,
@@ -35,6 +35,12 @@ you are the server (`ARTYNET`) or a client (`ARTY`).
 A flag in the middle of the sky flaps downwind, longer in a stronger wind.  A
 blast flashes and throws up debris.  The Apple and DOS players hear the shot,
 the whistle and the bang; a VT100 rings its bell for the bang.
+
+## The end of a match
+
+Every screen shows a trophy and each player's rounds, shots, hits, accuracy and
+own goals, with the longest hit and the best shot.  `T` still works, for the
+last word.
 
 ## The picture
 

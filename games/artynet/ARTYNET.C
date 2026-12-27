@@ -22,6 +22,9 @@
  * says how big its character cells are) shows it in colour; any other shows
  * it as 70 by 18 characters.  Define ARTY_TEXT to force the characters.
  *
+ * A match ends with a trophy and each player's figures on every screen ("P row
+ * text" to the clients).
+ *
  * Every screen has the same four lines under the picture: news, chat, what you
  * are asked (or who is awaited), and the score.  Press T at any time to say
  * something to everyone.
@@ -66,7 +69,9 @@
 #define HMAX    159             /* highest y the Apple can draw    */
 #define SCALE   3.6             /* pixels per unit of ARTY physics */
 #define DT      0.05
-#define WINS    3
+#ifndef WINS
+#define WINS    3               /* rounds that take the match      */
+#endif
 
 #define VCOLS   70              /* VT100 playfield                 */
 #define VROWS   18
@@ -101,6 +106,10 @@ static int tx[NPMAX], alive[NPMAX], shield[NPMAX], cash[NPMAX];
 static int inv[NPMAX][NW], score[NPMAX];
 static int lastang[NPMAX], lastpow[NPMAX];
 static int wind;
+/* the figures for the end of the match */
+static int shots[NPMAX], hits[NPMAX], own[NPMAX], longest[NPMAX];
+static char vpage[19][80];      /* the victory page                */
+static int vlines;              /* lines in it; 0 when not showing */
 static int fast;
 static int last_impact, last_off;
 
@@ -672,7 +681,7 @@ static void a_msg_but(int but, int row, const char *text)
 /* the welcome is the first NSHORT lines of the help */
 #define NSHORT  8
 static const char *help_text[] = {
-    "ARTILLERY  version 1.1, December 2026",
+    "ARTILLERY  version 1.2, December 2026",
     "by Chris Pollitt and Claude",
     "",
     "Keys:  T        talk to everyone (Return sends, Esc drops it)",
@@ -817,14 +826,11 @@ static void both(int n, const char *text)
 }
 
 /* the score and wind on every screen */
-static void show_status(void)
+static void send_status(void)
 {
     char status[160], arrows[12], sc[80];
     int k;
 
-    if (!gfx)
-        printf("\033[2J");
-    render();
     wind_arrows(arrows);
     scores(sc);
     for (k = 0; k < np; k++) {
@@ -835,6 +841,14 @@ static void show_status(void)
         else
             a_msg_to(k, 20 + SCORE, status);
     }
+}
+
+static void show_status(void)
+{
+    if (!gfx)
+        printf("\033[2J");
+    render();
+    send_status();
     v_line(NEWS, hline[NEWS]);
     v_line(CHAT, hline[CHAT]);
     v_line(ASKL, hline[ASKL]);
@@ -848,6 +862,16 @@ static void redraw(void)
     flag_draw();
     shown = 1;
     show_status();
+}
+
+static void victory_show(void)
+{
+    int i;
+
+    printf("\033[2J\033[H");
+    for (i = 0; i < vlines; i++)
+        printf("%s\n", vpage[i]);
+    fflush(stdout);
 }
 
 static void help_open(void)
@@ -866,10 +890,14 @@ static void help_close(void)
         return;
     helping = 0;
     printf("\033[2J");
-    if (gfx)
-        gfx_dirty();
-    if (gfx || shown)
-        render();
+    if (vlines)
+        victory_show();
+    else {
+        if (gfx)
+            gfx_dirty();
+        if (gfx || shown)
+            render();
+    }
     for (n = 0; n < 4; n++)
         v_line(n, hline[n]);
 }
@@ -1463,7 +1491,7 @@ static char result[80];         /* how the last shot went */
 static void turn(int who)
 {
     char text[160], stock[80];
-    int wp = 1, d, dead, dir, k, t = -1;
+    int wp = 1, d, dead, dir, k, t = -1, had[NPMAX], struck = 0, far_hit = 0;
 
     sprintf(text, "%s%s%s to fire.", result, result[0] ? "  " : "", pname[who]);
     both(NEWS, text);
@@ -1489,7 +1517,22 @@ static void turn(int who)
     both(NEWS, text);
     both(ASKL, "");
     dir = (who == RIGHTP) != (lastang[who] > 90) ? -1 : 1;
+    memcpy(had, shield, sizeof had);
     dead = shoot(who, lastang[who], lastpow[who], wp);
+    shots[who]++;
+    for (k = 0; k < np; k++)        /* killed, or a shield knocked off */
+        if ((dead & (1 << k)) || (had[k] && !shield[k])) {
+            if (k == who)
+                own[who]++;
+            else {
+                struck = 1;
+                if (abs(tx[k] - tx[who]) > far_hit)
+                    far_hit = abs(tx[k] - tx[who]);
+            }
+        }
+    hits[who] += struck;
+    if (far_hit > longest[who])
+        longest[who] = far_hit;
     if (!dead) {
         /* the living enemy nearest to where it came down */
         for (k = 0; k < np; k++)
@@ -1516,6 +1559,57 @@ static int living(void)
     for (k = 0; k < np; k++)
         n += alive[k];
     return n;
+}
+
+/* the trophy and the figures, on every screen */
+static void victory(int winner)
+{
+    static const char *cup[] = {
+        "                              ___________",
+        "                         .---|           |---.",
+        "                         '--.|     #1    |.--'",
+        "                              \\         /",
+        "                               '.     .'",
+        "                                 )   (",
+        "                              __/_____\\__" };
+    char line[100], msg[100];
+    int i, k, n = 0, far_one = -1, sharp = -1;
+
+    for (i = 0; i < (int) (sizeof cup / sizeof cup[0]); i++)
+        strcpy(vpage[n++], cup[i]);
+    vpage[n++][0] = '\0';
+    sprintf(line, "*** %.12s WINS THE MATCH! ***", pname[winner]);
+    sprintf(vpage[n++], "%*s%s", (int) (68 - strlen(line)) / 2, "", line);
+    vpage[n++][0] = '\0';
+    strcpy(vpage[n++],
+           "          PLAYER        ROUNDS  SHOTS  HITS  ON TARGET  OWN GOALS");
+    for (k = 0; k < np; k++) {
+        sprintf(vpage[n++], "          %-12.12s  %6d  %5d  %4d  %8d%%  %9d",
+                pname[k], score[k], shots[k], hits[k],
+                shots[k] ? 100 * hits[k] / shots[k] : 0, own[k]);
+        if (longest[k] && (far_one < 0 || longest[k] > longest[far_one]))
+            far_one = k;
+        if (hits[k] && (sharp < 0
+                        || hits[k] * shots[sharp] > hits[sharp] * shots[k]))
+            sharp = k;
+    }
+    vpage[n++][0] = '\0';
+    if (far_one >= 0)
+        sprintf(vpage[n++], "          Longest hit:   %.12s, %d columns",
+                pname[far_one], longest[far_one]);
+    if (sharp >= 0)
+        sprintf(vpage[n++], "          Sharpshooter:  %.12s", pname[sharp]);
+    while (n < 19)
+        vpage[n++][0] = '\0';
+    for (i = 0; i < n; i++) {
+        sprintf(msg, "P %d %.79s", i, vpage[i]);
+        for (k = 1; k < np; k++)
+            net_line(peer[k], msg);
+    }
+    gfx_flush();
+    vlines = n;
+    shown = 0;
+    victory_show();
 }
 
 /* what to call a player: by the name they wait under */
@@ -1576,6 +1670,7 @@ int main(int argc, char **argv)
     do {
         for (k = 0; k < np; k++) {
             score[k] = 0;
+            shots[k] = hits[k] = own[k] = longest[k] = 0;
             cash[k] = START_CASH;
             shield[k] = 0;
             lastang[k] = 45;
@@ -1587,6 +1682,7 @@ int main(int argc, char **argv)
             printf("\033[2J");
             a_all("Z");
             shown = 0;
+            vlines = 0;
             v_line(CHAT, hline[CHAT]);
             a_msg_but(0, 20 + CHAT, hline[CHAT]);
             for (k = 0; k < np; k++)
@@ -1627,11 +1723,14 @@ int main(int argc, char **argv)
             }
             both(NEWS, text);
             both(ASKL, "");
+            send_status();
             pause_s(3.0);
         }
         sprintf(text, "%s WINS THE MATCH!  ", pname[best]);
         scores(text + strlen(text));
+        victory(best);
         both(NEWS, text);
+        both(ASKL, "");
         ask(HOSTP, "Play again? 1 = yes", 0, 0, 1, &again);
     } while (again);
 
